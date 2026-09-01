@@ -1,10 +1,24 @@
 # Dependencies
 node_modules/
 
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
 # Build and test output
 bin/
+build/
 dist/
 coverage/
+*.egg-info/
 
 # Local environment and secrets
 .env

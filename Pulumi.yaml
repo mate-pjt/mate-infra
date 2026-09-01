@@ -1,0 +1,10 @@
+name: mate-infra
+description: Mate AWS infrastructure managed with Pulumi
+runtime:
+  name: python
+  options:
+    toolchain: uv
+config:
+  pulumi:tags:
+    value:
+      pulumi:template: aws-python
