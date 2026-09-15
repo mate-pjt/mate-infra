@@ -1,0 +1,6 @@
+# test 배포에만 합성한다. 실제 메일 설정은 Parameter Store에서 읽는다.
+services:
+  backend:
+    environment:
+      MATE_RUNTIME_MAILPIT_HOST: "127.0.0.1"
+      MATE_RUNTIME_MAILPIT_PORT: "1025"

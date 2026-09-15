@@ -1,0 +1,24 @@
+# 테스트 메일만 보관한다. SMTP 중계·자동 전달 설정은 넣지 않는다.
+services:
+  mailpit:
+    image: axllent/mailpit:v1.29.2@sha256:030f06031ce5c60913ac9363da1ab0d4be6fd2a78147dd0e1ca0fcac665d6b34
+    container_name: mate-test-mailpit
+    ports: ["127.0.0.1:1025:1025", "127.0.0.1:8025:8025"]
+    environment:
+      MP_MAX_MESSAGES: "500"
+      MP_DATABASE: /data/mailpit.db
+    volumes: [mate_test_mailpit:/data]
+    read_only: true
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    cpus: "0.5"
+    pids_limit: 128
+    restart: unless-stopped
+    logging:
+      driver: local
+      options: {max-size: 10m, max-file: "3"}
+volumes:
+  mate_test_mailpit:
+    name: mate_test_mailpit

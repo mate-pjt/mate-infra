@@ -1,0 +1,155 @@
+"""VM 파일의 포트·인증·권한·이미지 고정 계약을 검사한다."""
+
+import json
+import re
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def compose(name):
+    return yaml.safe_load((ROOT / f"ops/compose/{name}.yaml").read_text())
+
+
+def test_vm_exposes_only_loopback_database_and_backend():
+    database = compose("test-database")["services"]["postgres"]
+    assert database["ports"] == ["127.0.0.1:15432:5432"]
+    assert "POSTGRES_PASSWORD" not in database["environment"]
+    assert database["environment"]["POSTGRES_DB"] == "mate_test"
+    assert "mate_test_postgres" in compose("test-database")["volumes"]
+    backend = compose("backend")["services"]["backend"]
+    assert backend["environment"]["SERVER_ADDRESS"] == "127.0.0.1"
+    assert backend["user"] == "10001:10001"
+    assert backend["read_only"] is True
+    assert backend["cap_drop"] == ["ALL"]
+    assert all("docker.sock" not in str(mount) for mount in backend["volumes"])
+    assert not {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD"}.intersection(
+        backend["environment"]
+    )
+
+
+def test_infrastructure_images_are_pinned_and_tunnel_token_is_file():
+    for filename in ("proxy", "test-database", "test-mailpit"):
+        for service in compose(filename)["services"].values():
+            assert re.search(r"@sha256:[0-9a-f]{64}$", service["image"])
+            assert service["logging"]["driver"] == "local"
+    tunnel = compose("proxy")["services"]["tunnel"]
+    assert "--token-file" in tunnel["command"]
+    assert "--token" not in tunnel["command"]
+    assert tunnel["profiles"] == ["edge"]
+
+
+def test_mailpit_is_loopback_only_and_only_test_backend_trusts_it():
+    document = compose("test-mailpit")
+    mailpit = document["services"]["mailpit"]
+    assert mailpit["ports"] == ["127.0.0.1:1025:1025", "127.0.0.1:8025:8025"]
+    # 기본 bridge 네트워크를 사용하여 loopback 포트 매핑이 실제 생성되도록 한다.
+    assert "networks" not in mailpit
+    assert "networks" not in document
+    assert mailpit["environment"] == {"MP_MAX_MESSAGES": "500", "MP_DATABASE": "/data/mailpit.db"}
+    assert mailpit["volumes"] == ["mate_test_mailpit:/data"]
+    assert mailpit["cap_drop"] == ["ALL"]
+    assert mailpit["read_only"] is True
+    assert compose("backend-test")["services"]["backend"]["environment"] == {
+        "MATE_RUNTIME_MAILPIT_HOST": "127.0.0.1",
+        "MATE_RUNTIME_MAILPIT_PORT": "1025",
+    }
+    assert not any(
+        "MAILPIT" in key for key in compose("backend")["services"]["backend"]["environment"]
+    )
+    installer = (ROOT / "ops/install.py").read_text()
+    assert '"compose/test-mailpit.yaml"' in installer
+    assert '"compose/backend-test.yaml"' in installer
+
+
+def test_runtime_executes_java_without_a_parameter_file_loader():
+    dockerfile = (ROOT / "ops/runtime/Dockerfile").read_text()
+    entrypoint = next(line for line in dockerfile.splitlines() if line.startswith("ENTRYPOINT "))
+    assert json.loads(entrypoint.removeprefix("ENTRYPOINT ")) == [
+        "java",
+        "-XX:MaxRAMPercentage=65.0",
+        "-XX:+ExitOnOutOfMemoryError",
+        "-jar",
+        "/app/app.jar",
+    ]
+    assert "python3" not in dockerfile
+    assert "boto3" not in dockerfile
+    assert "start.py" not in dockerfile
+    assert "!start.py" not in (ROOT / "ops/runtime/.dockerignore").read_text()
+    assert "USER 10001:10001" in dockerfile
+    # Spring의 credential_process가 호출하므로 AWS helper는 계속 필요하다.
+    assert "aws_signing_helper version" in dockerfile
+
+
+def test_runtime_preserves_public_deployment_guards_and_aws_identity():
+    backend = compose("backend")["services"]["backend"]
+    assert backend["command"] == [
+        "--spring.profiles.active=${BACKEND_SPRING_PROFILE:?}",
+        "--logging.config=file:/run/mate/logback-spring.xml",
+        "--server.shutdown=graceful",
+        "--spring.lifecycle.timeout-per-shutdown-phase=5m",
+        "--management.endpoints.web.exposure.include=health,info",
+        r"--server.tomcat.remoteip.internal-proxies=127\.0\.0\.1",
+        "--mate.auth.http.trusted-proxy-cidrs=127.0.0.1/32",
+        "--mate.internal-api.token-required=true",
+        "--spring.flyway.enabled=${BACKEND_FLYWAY_ENABLED:?}",
+        "--spring.datasource.hikari.maximum-pool-size=${BACKEND_MAX_POOL_SIZE:?}",
+        "--spring.datasource.hikari.minimum-idle=${BACKEND_MIN_IDLE:?}",
+    ]
+    assert "SPRING_CONFIG_ADDITIONAL_LOCATION" not in backend["environment"]
+    assert "SPRING_CONFIG_IMPORT" not in backend["environment"]
+    assert backend["tmpfs"] == ["/tmp:size=256m,uid=10001,gid=10001,mode=1777"]
+    assert backend["init"] is True
+    assert backend["stop_grace_period"] == "20m"
+    assert backend["environment"]["AWS_PROFILE"] == "mate-${MATE_ENVIRONMENT}-runtime"
+    assert backend["environment"]["AWS_CONFIG_FILE"] == "/run/identity/config"
+    identity = next(mount for mount in backend["volumes"] if mount["target"] == "/run/identity")
+    assert identity["source"] == "/etc/mate/${MATE_ENVIRONMENT}/identity"
+    assert identity["read_only"] is True
+    assert identity["bind"]["create_host_path"] is False
+
+
+def test_container_logging_is_console_only_and_installed_read_only():
+    import xml.etree.ElementTree as ET
+
+    config = ET.parse(ROOT / "ops/runtime/logback-spring.xml").getroot()
+    appenders = config.findall("appender")
+    assert len(appenders) == 1
+    assert appenders[0].attrib == {
+        "name": "CONSOLE",
+        "class": "ch.qos.logback.core.ConsoleAppender",
+    }
+    assert config.findall(".//file") == []
+    assert {ref.attrib["ref"] for ref in config.findall(".//appender-ref")} == {"CONSOLE"}
+    for profile, root_level, app_level in (("!prod", "INFO", "DEBUG"), ("prod", "WARN", "INFO")):
+        node = config.find(f"springProfile[@name='{profile}']")
+        assert node.find("root").attrib["level"] == root_level
+        assert node.find("logger").attrib == {"name": "kr.co.mate", "level": app_level}
+    backend = compose("backend")["services"]["backend"]
+    assert backend["read_only"] is True
+    mount = next(m for m in backend["volumes"] if m["target"] == "/run/mate/logback-spring.xml")
+    assert mount["source"] == "/opt/mate/ops/runtime/logback-spring.xml"
+    assert mount["read_only"] is True
+    assert mount["bind"]["create_host_path"] is False
+    assert '"runtime/logback-spring.xml"' in (ROOT / "ops/install.py").read_text()
+
+
+def test_database_scripts_never_target_the_other_environment():
+    for environment in ("test", "prod"):
+        sql = (ROOT / f"ops/database/{environment}-roles.sql").read_text()
+        other = "prod" if environment == "test" else "test"
+        assert f"mate_{other}" not in sql
+        assert f"current_database() = 'mate_{environment}'" in sql
+        assert "REVOKE CREATE ON SCHEMA public FROM PUBLIC" in sql
+        assert "PASSWORD '" not in sql
+
+
+def test_test_database_uses_one_non_admin_role():
+    sql = (ROOT / "ops/database/test-roles.sql").read_text()
+    assert sql.count("CREATE ROLE") == 1
+    assert "mate_test_owner" not in sql
+    assert "mate_test_migrator" not in sql
+    assert "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS" in sql
+    assert "GRANT USAGE, CREATE ON SCHEMA public TO mate_test_app" in sql

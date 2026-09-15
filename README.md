@@ -43,3 +43,10 @@ prod
 ## Current status
 
 Pulumi 프로젝트의 초기 구조를 구성하는 단계입니다. 아직 이 프로젝트로 생성한 AWS 자원은 없습니다.
+
+## Backend VM 배포
+
+[Backend 배포 절차](docs/backend-deployment.md)와 [VM 초기화](docs/runbook.md)를 따릅니다.
+Backend는 Java로 직접 실행되며 Spring이 Parameter Store를 직접 읽습니다.
+관련 Backend 연동 이슈는 완료된 MAT-216이며, 직접 연동을 검증한 jar만 배포합니다.
+Python 설정 변환기는 사용하지 않습니다. `pulumi up`은 VM 설치·배포를 실행하지 않습니다.
