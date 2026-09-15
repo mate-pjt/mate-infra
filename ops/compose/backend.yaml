@@ -1,0 +1,61 @@
+# 인프라에서 만든 runtime Dockerfile로 빌드한 이미지 전용이다.
+services:
+  backend:
+    image: ${BACKEND_IMAGE:?An approved image digest is required}
+    container_name: mate-${MATE_ENVIRONMENT:?}-${SLOT:?}
+    network_mode: host
+    user: "10001:10001"
+    read_only: true
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    # 수동 stop의 상한. deploy.py는 SIGTERM 후 기다리며 강제 kill하지 않는다.
+    stop_grace_period: 20m
+    mem_limit: ${BACKEND_MEMORY:?}
+    cpus: ${BACKEND_CPUS:?}
+    pids_limit: 512
+    # 비밀값 없는 배포 정책만 전달한다. 앱 설정/비밀값은 Spring이 SSM에서 직접 읽는다.
+    # CLI 속성으로 고정해 외부 설정이 종료·권한 경계를 덮어쓰지 못하게 한다.
+    command:
+      - --spring.profiles.active=${BACKEND_SPRING_PROFILE:?}
+      - --logging.config=file:/run/mate/logback-spring.xml
+      - --server.shutdown=graceful
+      - --spring.lifecycle.timeout-per-shutdown-phase=5m
+      - --management.endpoints.web.exposure.include=health,info
+      - '--server.tomcat.remoteip.internal-proxies=127\.0\.0\.1'
+      - --mate.auth.http.trusted-proxy-cidrs=127.0.0.1/32
+      - --mate.internal-api.token-required=true
+      - --spring.flyway.enabled=${BACKEND_FLYWAY_ENABLED:?}
+      - --spring.datasource.hikari.maximum-pool-size=${BACKEND_MAX_POOL_SIZE:?}
+      - --spring.datasource.hikari.minimum-idle=${BACKEND_MIN_IDLE:?}
+    environment:
+      MATE_ENVIRONMENT: ${MATE_ENVIRONMENT}
+      SERVER_ADDRESS: "127.0.0.1"
+      SERVER_PORT: ${BACKEND_PORT:?}
+      AWS_REGION: ap-northeast-2
+      AWS_PROFILE: mate-${MATE_ENVIRONMENT}-runtime
+      AWS_CONFIG_FILE: /run/identity/config
+      AWS_SDK_LOAD_CONFIG: "1"
+      AWS_EC2_METADATA_DISABLED: "true"
+    volumes:
+      - type: bind
+        source: /opt/mate/ops/runtime/logback-spring.xml
+        target: /run/mate/logback-spring.xml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /etc/mate/${MATE_ENVIRONMENT}/identity
+        target: /run/identity
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /etc/mate/rds-ca-bundle.pem
+        target: /run/rds-ca-bundle.pem
+        read_only: true
+        bind: {create_host_path: false}
+    tmpfs:
+      - /tmp:size=256m,uid=10001,gid=10001,mode=1777
+    logging:
+      driver: local
+      options: {max-size: 10m, max-file: "3"}
