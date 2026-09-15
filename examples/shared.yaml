@@ -1,0 +1,31 @@
+# Reference only; placeholders deliberately require operator input.
+config:
+  aws:region: ap-northeast-2
+  network:vpcCidr: 10.40.0.0/16
+  network:availabilityZones: [ap-northeast-2a, ap-northeast-2c]
+  network:publicSubnetCidr: 10.40.0.0/24
+  network:databaseSubnetCidrs: [10.40.10.0/24, 10.40.11.0/24]
+  database:databaseName: mate_prod
+  database:engineVersion: '16.6'
+  database:instanceClass: db.t4g.micro
+  database:allocatedStorage: 20
+  database:maxAllocatedStorage: 100
+  database:backupRetentionDays: 7
+  database:multiAz: false
+  database:deletionProtection: true
+  storage:archiveStorageClass: GLACIER_IR
+  storage:abortIncompleteMultipartUploadDays: 7
+  vpn:instanceType: t4g.nano
+  vpn:amiId: REPLACE_WITH_REGION_SPECIFIC_UBUNTU_24_04_ARM64_AMI
+  vpn:wireguardCidr: 10.90.0.0/24
+  vpn:serverAddress: 10.90.0.1/24
+  vpn:listenPort: 51820
+  vpn:peers:
+    - name: vm-client
+      address: 10.90.0.2/32
+      publicKey: REPLACE_WITH_CLIENT_PUBLIC_KEY
+  identity:enabled: false
+  email:enabled: false
+  edge:enabled: false
+  edge:publishTestApi: false
+  edge:publishProdApi: false

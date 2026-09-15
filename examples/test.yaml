@@ -1,0 +1,13 @@
+# Reference only; not an active Pulumi stack. Supply secrets separately.
+config:
+  aws:region: ap-northeast-2
+  runtime:enabled: false
+  storage:documentAllowedOrigins:
+    - https://app.example.invalid
+  backend:plainParameters:
+    spring.datasource.url: jdbc:postgresql://127.0.0.1:15432/mate_test
+    spring.datasource.username: mate_test_app
+    spring.mail.host: '127.0.0.1'
+    spring.mail.port: '1025'
+  backend:secretParameterVersions:
+    spring.datasource.password: 1

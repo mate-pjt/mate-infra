@@ -19,7 +19,9 @@ sudo docker compose -p mate-edge -f /opt/mate/ops/compose/proxy.yaml up -d proxy
 ```
 
 HTTPS 진입점과 Tunnel token은 외부 선행 조건이다. 선택적 `edge` profile은 해당 준비가
-끝난 뒤 사용한다. 이 PR은 Cloudflare 리소스나 DNS를 생성하지 않는다.
+끝난 뒤 사용한다. Pulumi의 선택적 `edge` 구성은 Tunnel과 API DNS를 정의하지만,
+VM 설치·배포 명령은 Cloudflare 리소스나 DNS를 생성하지 않는다.
+설정과 공개 기본값은 [인프라 설정](configuration.md)을 따른다.
 
 빈 `mate_test` DB에 `ops/database/test-roles.sql`을 관리자로 실행한다.
 `mate_test_app` 하나로 API와 Flyway를 실행하며 암호는 `psql`의 `\password`로 지정한다.
