@@ -23,6 +23,18 @@ jobs:
       - run: uv sync --frozen
       - run: uv run ruff check ops tests/docker_backend.py tests/test_deploy.py tests/test_install.py tests/test_docker_integration.py tests/test_ops_contract.py
       - run: uv run ruff format --check ops tests/docker_backend.py tests/test_deploy.py tests/test_install.py tests/test_docker_integration.py tests/test_ops_contract.py
+      - name: Lint and format AWS infrastructure and mock tests
+        run: |
+          aws_paths=(
+            mate_infra/components mate_infra/config mate_infra/scripts
+            mate_infra/context.py mate_infra/stacks/environment.py mate_infra/stacks/shared.py
+            tests/conftest.py tests/test_backend_parameters.py tests/test_config.py
+            tests/test_database.py tests/test_document_storage.py tests/test_edge_email.py
+            tests/test_identity.py tests/test_network.py tests/test_storage.py
+            tests/test_vpn.py tests/test_stack_defaults.py
+          )
+          uv run ruff check "${aws_paths[@]}"
+          uv run ruff format --check "${aws_paths[@]}"
       # AWS·RDS·Parameter Store·운영 비밀값 없이 검증한다.
       - run: uv run pytest -q
         env:
