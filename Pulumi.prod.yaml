@@ -1,2 +1,14 @@
 config:
   aws:region: ap-northeast-2
+  runtime:enabled: true
+  runtime:sharedStack: shoon95/mate-infra/shared
+  runtime:sessionSeconds: 3600
+  backend:plainParameters:
+    spring.datasource.url: jdbc:postgresql://mate-shared-postgres.cpuwu4ck845d.ap-northeast-2.rds.amazonaws.com:5432/mate_prod?sslmode=verify-full&sslrootcert=/run/rds-ca-bundle.pem
+    spring.datasource.username: mate_prod_app
+  backend:secretParameterVersions:
+    spring.datasource.password: 1
+  backend:spring.datasource.password:
+    secure: AAABAIGxYl0hwKsVWMAoKnOZ6Ur8vQ0lkdeh5PAMGR1Mg4E3UFfRUg2SblHefRCPdrUkf9BjGtrj354Aw88LANf4FTdt6WWBD+yR
+  databaseBootstrap:migratorPassword:
+    secure: AAABACbgF2V4kPQtE68Wpry2j5UojbvQwtyjOYK3DAtiJqs7nyC17T3NzhnjAYs3PoLCs7hLYxJLGNB7Ahff+6m4TA2+cJbOOlTr

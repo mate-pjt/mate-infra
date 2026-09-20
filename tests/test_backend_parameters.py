@@ -90,10 +90,10 @@ def _deploy_prod_parameters(config: BackendParametersConfig) -> None:
 
 
 def test_prod_database_config_publishes_app_only_with_verified_tls(pulumi_mocks, monkeypatch):
-    """공개 예시의 운영 연결 계약을 mock 비밀값으로 검증한다."""
-    values = yaml.safe_load(
-        (Path(__file__).resolve().parents[1] / "examples/prod.yaml").read_text()
-    )["config"]
+    """실제 운영 스택 설정을 읽되, 비밀값과 AWS 호출은 mock으로 검증한다."""
+    values = yaml.safe_load((Path(__file__).resolve().parents[1] / "Pulumi.prod.yaml").read_text())[
+        "config"
+    ]
     source = Mock()
     source.get_object.side_effect = lambda name: values.get(f"backend:{name}")
 
@@ -119,7 +119,7 @@ def test_prod_database_config_publishes_app_only_with_verified_tls(pulumi_mocks,
     url = parameters[prefix + "spring.datasource.url"]["value"]["value"]
     parsed = urlsplit(url.removeprefix("jdbc:"))
     assert parsed.scheme == "postgresql" and parsed.path == "/mate_prod"
-    assert parsed.hostname == "database.example.invalid"
+    assert parsed.hostname == ("mate-shared-postgres.cpuwu4ck845d.ap-northeast-2.rds.amazonaws.com")
     assert parsed.port == 5432 and parsed.username is None and parsed.password is None
     assert parse_qs(parsed.query) == {
         "sslmode": ["verify-full"],

@@ -1,9 +1,0 @@
-# Reference only; not an active Pulumi stack. Supply secrets separately.
-config:
-  aws:region: ap-northeast-2
-  runtime:enabled: false
-  backend:plainParameters:
-    spring.datasource.url: jdbc:postgresql://database.example.invalid:5432/mate_prod?sslmode=verify-full&sslrootcert=/run/rds-ca-bundle.pem
-    spring.datasource.username: mate_prod_app
-  backend:secretParameterVersions:
-    spring.datasource.password: 1
