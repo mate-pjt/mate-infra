@@ -13,9 +13,12 @@ def compose(name):
     return yaml.safe_load((ROOT / f"ops/compose/{name}.yaml").read_text())
 
 
-def test_vm_exposes_only_loopback_database_and_backend():
+def test_vm_exposes_database_on_loopback_and_vpn_only():
     database = compose("test-database")["services"]["postgres"]
-    assert database["ports"] == ["127.0.0.1:15432:5432"]
+    assert database["ports"] == [
+        "127.0.0.1:15432:5432",
+        "10.60.0.2:15432:5432",
+    ]
     assert "POSTGRES_PASSWORD" not in database["environment"]
     assert database["environment"]["POSTGRES_DB"] == "mate_test"
     assert "mate_test_postgres" in compose("test-database")["volumes"]

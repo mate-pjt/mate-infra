@@ -194,6 +194,42 @@ def test_vpn_gateway_uses_minimum_network_access(pulumi_mocks, instance_type: st
     assert elastic_ip.inputs["domain"] == "vpc"
 
 
+def test_wireguard_peer_forwarding_is_limited_to_mac_test_database() -> None:
+    """피어 간 전달은 Mac의 테스트 DB 접속과 해당 연결의 응답으로 한정한다."""
+    user_data = _build_user_data(
+        config=_vpn_config(),
+        region="ap-northeast-2",
+        server_private_key_parameter_name="/mate/shared/vpn/server-private-key",
+        vpc_cidr="10.50.0.0/16",
+    )
+    up = [
+        line.removeprefix("PostUp = ")
+        for line in user_data.splitlines()
+        if line.startswith("PostUp = ")
+    ]
+    down = [
+        line.removeprefix("PostDown = ")
+        for line in user_data.splitlines()
+        if line.startswith("PostDown = ")
+    ]
+    request = (
+        "iptables -A FORWARD -i %i -o %i -s 10.60.0.3/32 -d 10.60.0.2/32 "
+        "-p tcp -m multiport --dports 15432,1025,8025 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT"
+    )
+    response = (
+        "iptables -A FORWARD -i %i -o %i -s 10.60.0.2/32 -d 10.60.0.3/32 "
+        "-p tcp -m multiport --sports 15432,1025,8025 -m conntrack --ctstate ESTABLISHED -j ACCEPT"
+    )
+    drop = "iptables -A FORWARD -i %i -j DROP"
+    rds = "iptables -A FORWARD -i %i -d 10.50.0.0/16 -p tcp --dport 5432 -j ACCEPT"
+
+    # DROP 이전의 예외 전체를 비교하여 광범위 허용이나 중복 규칙도 검출한다.
+    assert up.count(drop) == 1
+    assert up[: up.index(drop)] == [rds, request, response]
+    assert [rule for rule in up if "-i %i -o %i" in rule] == [request, response]
+    assert down == [rule.replace(" -A ", " -D ", 1) for rule in up]
+
+
 def test_wireguard_bootstrap_script_has_valid_bash_syntax() -> None:
     """렌더링한 EC2 부팅 스크립트의 Bash 문법을 검사"""
     user_data = _build_user_data(
