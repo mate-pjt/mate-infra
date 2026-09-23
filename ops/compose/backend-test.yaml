@@ -2,5 +2,7 @@
 services:
   backend:
     environment:
-      MATE_RUNTIME_MAILPIT_HOST: "127.0.0.1"
+      # 공유 테스트 DB의 구조 변경은 Mac 실행이 아니라 VM 배포에서 수행한다.
+      SPRING_FLYWAY_ENABLED: "true"
+      MATE_RUNTIME_MAILPIT_HOST: "10.60.0.2"
       MATE_RUNTIME_MAILPIT_PORT: "1025"

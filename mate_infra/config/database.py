@@ -1,5 +1,3 @@
-"""PostgreSQL RDS에 사용하는 Pulumi 설정을 관리"""
-
 from dataclasses import dataclass
 
 import pulumi
@@ -7,8 +5,6 @@ import pulumi
 
 @dataclass(frozen=True)
 class DatabaseConfig:
-    """shared 스택의 운영 PostgreSQL RDS 설정을 보관"""
-
     database_name: str
     engine_version: str
     instance_class: str
@@ -18,24 +14,7 @@ class DatabaseConfig:
     multi_az: bool
     deletion_protection: bool
 
-    @classmethod
-    def from_pulumi(cls) -> DatabaseConfig:
-        """Pulumi 설정에서 DatabaseConfig를 생성"""
-        config = pulumi.Config("database")
-
-        return cls(
-            database_name=config.require("databaseName"),
-            engine_version=config.require("engineVersion"),
-            instance_class=config.require("instanceClass"),
-            allocated_storage=config.require_int("allocatedStorage"),
-            max_allocated_storage=config.require_int("maxAllocatedStorage"),
-            backup_retention_days=config.require_int("backupRetentionDays"),
-            multi_az=config.require_bool("multiAz"),
-            deletion_protection=config.require_bool("deletionProtection"),
-        )
-
     def __post_init__(self) -> None:
-        """객체 생성 직후 RDS 설정의 안전한 범위를 검증"""
         if (
             not 1 <= len(self.database_name) <= 63
             or not self.database_name.isascii()
@@ -48,23 +27,37 @@ class DatabaseConfig:
             )
 
         version_parts = self.engine_version.split(".")
+
         if (
             len(version_parts) != 2
             or version_parts[0] != "16"
             or not all(part.isdigit() for part in version_parts)
         ):
-            raise ValueError("Database engine version must be a PostgreSQL 16 minor version.")
+            raise ValueError("현재 구성은 PostgreSQL 16.x 버전을 사용합니다.")
 
         if not self.instance_class.startswith("db."):
-            raise ValueError("Database instance class must start with 'db.'.")
+            raise ValueError("RDS 인스턴스 클래스는 db.로 시작해야 합니다.")
 
         if self.allocated_storage < 20:
-            raise ValueError("Database allocated storage must be at least 20 GiB.")
+            raise ValueError("현재 구성의 초기 저장 용량은 20GiB 이상이어야 합니다.")
 
         if self.max_allocated_storage < self.allocated_storage:
-            raise ValueError(
-                "Database maximum storage must be greater than or equal to allocated storage."
-            )
+            raise ValueError("최대 저장 용량은 초기 저장 용량 이상이어야 합니다.")
 
         if not 1 <= self.backup_retention_days <= 35:
-            raise ValueError("Database backup retention must be between 1 and 35 days.")
+            raise ValueError("백업 보관 기간은 1일부터 35일 사이여야 합니다.")
+
+    @classmethod
+    def from_pulumi(cls) -> "DatabaseConfig":
+        config = pulumi.Config("database")
+
+        return cls(
+            database_name=config.require("databaseName"),
+            engine_version=config.require("engineVersion"),
+            instance_class=config.require("instanceClass"),
+            allocated_storage=config.require_int("allocatedStorage"),
+            max_allocated_storage=config.require_int("maxAllocatedStorage"),
+            backup_retention_days=config.require_int("backupRetentionDays"),
+            multi_az=config.require_bool("multiAz"),
+            deletion_protection=config.require_bool("deletionProtection"),
+        )

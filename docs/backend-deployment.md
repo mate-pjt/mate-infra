@@ -21,7 +21,14 @@ socket 권한이나 임의 root 실행 권한을 받지 않는다. runner label 
 - 공통 Compose가 사용하는 `/etc/mate/rds-ca-bundle.pem` 공개 인증서가 필요하다.
 - `/opt/mate/ops/runtime/logback-spring.xml`을 설치한다. 앱은 읽기 전용 컨테이너에서
   콘솔로만 로그를 출력하고 Docker local 로그 드라이버가 회전·보관한다.
-- 테스트에서는 Flyway를 켜서 시작 시 미적용 migration만 적용한다. 운영에서는 현재 꺼져 있다.
+- Mac의 dev 실행은 Backend YAML 기본값대로 Flyway를 끈다. 테스트 VM에서는
+  `backend-test.yaml`의 `SPRING_FLYWAY_ENABLED=true`로만 활성화한다.
+  운영은 Backend `application-prod.yml`의 Flyway 활성화 설정을 그대로 사용한다.
+  공통 Compose와 배포 스크립트는 Flyway 값을 덮어쓰지 않는다.
+  운영 적용 전 앱 계정의 DDL 권한과 기존 테이블 소유권을 확인해야 한다.
+  `prod-roles.sql`은 새 운영 DB에서 앱과 Flyway가 동일한 비관리자 계정을 사용하도록
+  구성한다. `ops/database/bootstrap-prod.py`가 SSM 비밀번호 연결과 TLS/DDL을 검증한다.
+  기존 테이블 소유권은 자동 변경하지 않는다. 실제 Flyway migration 검증은 별도다.
 - migration은 앱 rollback과 함께 되돌아가지 않는다. 기존 버전과 호환되는 schema 변경을 사용한다.
 
 검토한 ops 디렉터리를 VM으로 전달한 후 `sudo python3 <전달 경로>/install.py --update`로

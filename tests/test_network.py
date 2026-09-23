@@ -3,14 +3,14 @@
 import pulumi
 
 from mate_infra.components.network import Network
-from mate_infra.config import NetworkConfig
+from mate_infra.config.network import NetworkConfig
 from mate_infra.context import DeploymentContext
 
 
 @pulumi.runtime.test
 def _deploy_network() -> None:
     """테스트용 Pulumi 런타임에서 네트워크를 생성"""
-    context = DeploymentContext.create(
+    context = DeploymentContext(
         stack="shared",
         region="ap-northeast-2",
     )

@@ -1,11 +1,7 @@
-"""도메인과 Cloudflare 계정이 준비된 경우에만 엣지 구성을 활성화한다."""
-
 import re
 from dataclasses import dataclass
 
 import pulumi
-
-from mate_infra.config.email import validate_domain
 
 
 @dataclass(frozen=True)
@@ -13,25 +9,39 @@ class EdgeConfig:
     account_id: str
     zone_id: str
     domain: str
-    # 테스트 API는 기본적으로 외부 공개하지 않는다.
     publish_test_api: bool = False
     publish_prod_api: bool = False
 
     def __post_init__(self) -> None:
-        for value in (self.account_id, self.zone_id):
+        for name, value in (
+            ("accountId", self.account_id),
+            ("zoneId", self.zone_id),
+        ):
             if re.fullmatch(r"[a-f0-9]{32}", value) is None:
-                raise ValueError("Cloudflare account and zone IDs must be 32 hex characters.")
-        validate_domain(self.domain)
+                raise ValueError(f"edge:{name}은 32자리 소문자 16진수여야 합니다.")
+
+        if (
+            len(self.domain) > 253
+            or "." not in self.domain
+            or any(
+                re.fullmatch(
+                    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",
+                    part,
+                )
+                is None
+                for part in self.domain.split(".")
+            )
+        ):
+            raise ValueError("edge:domain은 프로토콜이나 경로가 없는 소문자 도메인이어야 합니다.")
 
     @classmethod
-    def from_pulumi(cls) -> "EdgeConfig | None":
+    def from_pulumi(cls) -> "EdgeConfig":
         config = pulumi.Config("edge")
-        if not config.get_bool("enabled"):
-            return None
+
         return cls(
             account_id=config.require("accountId"),
             zone_id=config.require("zoneId"),
             domain=config.require("domain"),
-            publish_test_api=config.get_bool("publishTestApi") or False,
-            publish_prod_api=config.get_bool("publishProdApi") or False,
+            publish_test_api=(config.get_bool("publishTestApi") or False),
+            publish_prod_api=(config.get_bool("publishProdApi") or False),
         )

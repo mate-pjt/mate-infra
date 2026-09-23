@@ -16,7 +16,7 @@ ORIGINS = ["http://localhost:3000", "http://localhost:5173"]
 def deploy_documents():
     storage = DocumentStorage(
         "unit-documents",
-        context=DeploymentContext.create(stack="test", region="ap-northeast-2"),
+        context=DeploymentContext(stack="test", region="ap-northeast-2"),
         origins=ORIGINS,
     )
     return storage.bucket_name
@@ -50,14 +50,40 @@ def test_private_bucket_and_cors(pulumi_mocks):
     assert resources["unit-documents-bucket"]["forceDestroy"] is False
 
 
-@pytest.mark.parametrize("origins", [[], ["*"], ["http://localhost:3000/path"], [123]])
-def test_invalid_origins_rejected(origins):
+@pulumi.runtime.test
+def deploy_invalid_origins(origins):
+    storage = DocumentStorage(
+        "invalid",
+        context=DeploymentContext(stack="test", region="ap-northeast-2"),
+        origins=origins,
+    )
+    return storage.bucket_name
+
+
+@pytest.mark.parametrize(
+    "origins",
+    [
+        [],
+        ["*"],
+        ["http://localhost:3000/path"],
+        [123],
+        ["https://user:password@example.com"],
+        ["https://example.com?q=1"],
+        ["https://example.com#fragment"],
+        ["ftp://example.com"],
+        ["https://*.example.com"],
+        [" https://example.com"],
+        ["https://example.com:invalid"],
+        ["https://example.com:65536"],
+        ["https://example.com?"],
+        ["https://example.com#"],
+        ["https://example.com/"],
+    ],
+)
+def test_invalid_origins_rejected(pulumi_mocks, origins):
     with pytest.raises(ValueError):
-        DocumentStorage(
-            "invalid",
-            context=DeploymentContext.create(stack="test", region="ap-northeast-2"),
-            origins=origins,
-        )
+        deploy_invalid_origins(origins)
+    assert pulumi_mocks.resources == []
 
 
 def test_document_permission_is_scoped_and_archive_is_not_required():

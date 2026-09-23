@@ -28,6 +28,9 @@ coverage/
 *.key
 *.p12
 
+# Only this public CA certificate is version controlled; private keys stay ignored.
+!/certificates/mate-root-ca.crt.pem
+
 # Pulumi local artifacts
 .pulumi/
 

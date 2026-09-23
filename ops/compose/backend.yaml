@@ -26,9 +26,6 @@ services:
       - '--server.tomcat.remoteip.internal-proxies=127\.0\.0\.1'
       - --mate.auth.http.trusted-proxy-cidrs=127.0.0.1/32
       - --mate.internal-api.token-required=true
-      - --spring.flyway.enabled=${BACKEND_FLYWAY_ENABLED:?}
-      - --spring.datasource.hikari.maximum-pool-size=${BACKEND_MAX_POOL_SIZE:?}
-      - --spring.datasource.hikari.minimum-idle=${BACKEND_MIN_IDLE:?}
     environment:
       MATE_ENVIRONMENT: ${MATE_ENVIRONMENT}
       SERVER_ADDRESS: "127.0.0.1"

@@ -55,12 +55,12 @@ def test_running_does_not_hide_docker_errors(tmp_path, monkeypatch, stderr):
 
 
 @pytest.mark.parametrize(
-    ("environment", "profile", "max_pool", "min_idle", "base_port"),
-    [("test", "dev", "5", "1", 18210), ("prod", "prod", "10", "2", 18200)],
+    ("environment", "profile", "base_port"),
+    [("test", "dev", 18210), ("prod", "prod", 18200)],
 )
 @pytest.mark.parametrize("slot", ["blue", "green"])
 def test_start_passes_only_explicit_runtime_settings(
-    tmp_path, monkeypatch, environment, profile, max_pool, min_idle, base_port, slot
+    tmp_path, monkeypatch, environment, profile, base_port, slot
 ):
     # 배포 runner의 설정이나 비밀값이 그대로 컨테이너에 전달되지 않아야 한다.
     monkeypatch.setenv("SPRING_PROFILES_ACTIVE", "test")
@@ -93,9 +93,6 @@ def test_start_passes_only_explicit_runtime_settings(
         "BACKEND_MEMORY": "2g" if environment == "prod" else "1536m",
         "BACKEND_CPUS": "2" if environment == "prod" else "1",
         "BACKEND_SPRING_PROFILE": profile,
-        "BACKEND_FLYWAY_ENABLED": "true" if environment == "test" else "false",
-        "BACKEND_MAX_POOL_SIZE": max_pool,
-        "BACKEND_MIN_IDLE": min_idle,
     }
 
 

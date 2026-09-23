@@ -1,22 +1,11 @@
-"""shared 스택에서 사용하는 운영 PostgreSQL RDS를 생성"""
-
 import pulumi
 import pulumi_aws as aws
 
-from mate_infra.config import DatabaseConfig
+from mate_infra.config.database import DatabaseConfig
 from mate_infra.context import DeploymentContext
 
 
 class Database(pulumi.ComponentResource):
-    """운영 PostgreSQL 인스턴스와 네트워크 및 보안 설정을 함께 관리"""
-
-    instance_id: pulumi.Output[str]
-    database_name: pulumi.Output[str]
-    host: pulumi.Output[str]
-    port: pulumi.Output[int]
-    security_group_id: pulumi.Output[str]
-    master_secret_arn: pulumi.Output[str]
-
     def __init__(
         self,
         name: str,
@@ -25,17 +14,15 @@ class Database(pulumi.ComponentResource):
         config: DatabaseConfig,
         vpc_id: pulumi.Input[str],
         database_subnet_ids: pulumi.Input[list[str]],
+        vpn_security_group_id: pulumi.Input[str],
         opts: pulumi.ResourceOptions | None = None,
     ) -> None:
-        """운영 전용 비공개 PostgreSQL RDS와 관련 리소스를 생성"""
         super().__init__(
             "mate:components:Database",
             name,
             None,
             opts,
         )
-
-        child_options = pulumi.ResourceOptions(parent=self)
 
         security_group = aws.ec2.SecurityGroup(
             f"{name}-security-group",
@@ -44,7 +31,31 @@ class Database(pulumi.ComponentResource):
             vpc_id=vpc_id,
             revoke_rules_on_delete=True,
             tags=context.resource_tags("database-security-group"),
-            opts=child_options,
+            opts=pulumi.ResourceOptions(parent=self),
+        )
+
+        aws.vpc.SecurityGroupEgressRule(
+            f"{name}-vpn-egress",
+            security_group_id=vpn_security_group_id,
+            referenced_security_group_id=security_group.id,
+            from_port=5432,
+            to_port=5432,
+            ip_protocol="tcp",
+            description="Allow VPN gateway to reach PostgreSQL",
+            tags=context.resource_tags("database-vpn-egress"),
+            opts=pulumi.ResourceOptions(parent=self),
+        )
+
+        aws.vpc.SecurityGroupIngressRule(
+            f"{name}-vpn-ingress",
+            security_group_id=security_group.id,
+            referenced_security_group_id=vpn_security_group_id,
+            from_port=5432,
+            to_port=5432,
+            ip_protocol="tcp",
+            description="Allow PostgreSQL access from VPN gateway",
+            tags=context.resource_tags("database-vpn-ingress"),
+            opts=pulumi.ResourceOptions(parent=self),
         )
 
         subnet_group = aws.rds.SubnetGroup(
@@ -52,7 +63,7 @@ class Database(pulumi.ComponentResource):
             name=context.resource_name("database-subnet-group"),
             subnet_ids=database_subnet_ids,
             tags=context.resource_tags("database-subnet-group"),
-            opts=child_options,
+            opts=pulumi.ResourceOptions(parent=self),
         )
 
         parameter_group = aws.rds.ParameterGroup(
@@ -67,16 +78,16 @@ class Database(pulumi.ComponentResource):
                 ),
             ],
             tags=context.resource_tags("postgres16-parameter-group"),
-            opts=child_options,
+            opts=pulumi.ResourceOptions(parent=self),
         )
 
         instance = aws.rds.Instance(
             f"{name}-instance",
             identifier=context.resource_name("postgres"),
-            db_name=config.database_name,
             engine="postgres",
             engine_version=config.engine_version,
             instance_class=config.instance_class,
+            db_name=config.database_name,
             username="mate_admin",
             manage_master_user_password=True,
             port=5432,
@@ -103,13 +114,12 @@ class Database(pulumi.ComponentResource):
             copy_tags_to_snapshot=True,
             enabled_cloudwatch_logs_exports=["postgresql", "upgrade"],
             tags=context.resource_tags("postgres"),
-            opts=child_options,
+            opts=pulumi.ResourceOptions(parent=self),
         )
 
-        self.instance_id = instance.id
-        self.database_name = instance.db_name
         self.host = instance.address
         self.port = instance.port
+        self.database_name = instance.db_name
         self.security_group_id = security_group.id
         self.master_secret_arn = instance.master_user_secrets.apply(
             lambda secrets: secrets[0].secret_arn
@@ -117,10 +127,9 @@ class Database(pulumi.ComponentResource):
 
         self.register_outputs(
             {
-                "instanceId": self.instance_id,
-                "databaseName": self.database_name,
                 "host": self.host,
                 "port": self.port,
+                "databaseName": self.database_name,
                 "securityGroupId": self.security_group_id,
                 "masterSecretArn": self.master_secret_arn,
             }

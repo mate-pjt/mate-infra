@@ -138,7 +138,7 @@ def test_real_haproxy_switch_preserves_inflight_request(tmp_path):
             subprocess.run(["docker", "rm", "--force", container], capture_output=True, timeout=30)
 
 
-def test_postgres_role_scripts_are_idempotent_and_enforce_dml_only():
+def test_postgres_role_scripts_allow_app_migrations_without_admin_privileges():
     name = f"mate-infra-postgres-{uuid.uuid4().hex[:12]}"
     image = yaml.safe_load((ROOT / "ops/compose/test-database.yaml").read_text())["services"][
         "postgres"
@@ -196,7 +196,7 @@ def test_postgres_role_scripts_are_idempotent_and_enforce_dml_only():
             # RDS master와 유사하게 superuser가 아닌 DB 소유자로 실행한다.
             sql(database, "SET SESSION AUTHORIZATION infra_admin;\n" + script)
             sql(database, "SET SESSION AUTHORIZATION infra_admin;\n" + script)
-            owner = "mate_test_app" if environment == "test" else "mate_prod_owner"
+            owner = f"mate_{environment}_app"
             sql(
                 database,
                 f"SET ROLE {owner}; CREATE TABLE infra_probe(id int); INSERT INTO infra_probe VALUES (1);",
@@ -210,10 +210,32 @@ def test_postgres_role_scripts_are_idempotent_and_enforce_dml_only():
             )
             create_result = sql(
                 database,
-                f"SET ROLE mate_{environment}_app; CREATE TABLE forbidden(id int);",
+                f"SET ROLE mate_{environment}_app; CREATE TABLE migration_probe(id int); ALTER TABLE migration_probe ADD COLUMN label text; DROP TABLE migration_probe;",
                 check=False,
             )
-            assert (create_result.returncode == 0) is (environment == "test")
+            assert create_result.returncode == 0, create_result.stderr
+            # Flyway DDL does not grant cluster-level administration.
+            flags = sql(
+                database,
+                f"SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname = '{owner}';",
+            )
+            assert flags.stdout.splitlines()[2].strip() == "f"
+            for forbidden in (
+                "CREATE ROLE forbidden_role;",
+                "CREATE DATABASE forbidden_database;",
+                f"ALTER ROLE {owner} SUPERUSER;",
+                "SET ROLE infra_admin;",
+            ):
+                result = sql(
+                    database, f"SET SESSION AUTHORIZATION {owner}; " + forbidden, check=False
+                )
+                assert result.returncode != 0
+            denied_schema = sql(
+                database,
+                f"SET SESSION AUTHORIZATION {owner}; CREATE TABLE pg_catalog.forbidden(id int);",
+                check=False,
+            )
+            assert denied_schema.returncode != 0
         assert (
             sql(
                 "mate_prod",

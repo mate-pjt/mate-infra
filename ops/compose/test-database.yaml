@@ -2,7 +2,9 @@ services:
   postgres:
     image: postgres:16-bookworm@sha256:bb3e1a57e5407e0a5280b4211980a5e537f4abd234a87014ac979849a78dd825
     container_name: mate-test-postgres
-    ports: ["127.0.0.1:15432:5432"]
+    ports:
+      - "127.0.0.1:15432:5432"
+      - "10.60.0.2:15432:5432"
     environment:
       POSTGRES_DB: mate_test
       POSTGRES_USER: mate_test_admin
