@@ -4,14 +4,14 @@ import pulumi
 import pytest
 
 from mate_infra.components.database import Database
-from mate_infra.config import DatabaseConfig
+from mate_infra.config.database import DatabaseConfig
 from mate_infra.context import DeploymentContext
 
 
 @pulumi.runtime.test
 def _deploy_database(backup_retention_days: int = 7) -> None:
     """테스트용 Pulumi 런타임에서 PostgreSQL RDS를 생성"""
-    context = DeploymentContext.create(
+    context = DeploymentContext(
         stack="shared",
         region="ap-northeast-2",
     )
@@ -31,6 +31,7 @@ def _deploy_database(backup_retention_days: int = 7) -> None:
         context=context,
         config=config,
         vpc_id="test-vpc-id",
+        vpn_security_group_id="test-vpn-security-group-id",
         database_subnet_ids=[
             "test-database-subnet-1-id",
             "test-database-subnet-2-id",
@@ -115,3 +116,26 @@ def test_database_resources_are_secure_by_default(pulumi_mocks, backup_retention
         "postgresql",
         "upgrade",
     ]
+
+
+def test_database_only_accepts_postgres_from_vpn(pulumi_mocks):
+    _deploy_database()
+    ingress = [
+        r.inputs
+        for r in pulumi_mocks.resources
+        if r.typ == "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule"
+    ]
+    egress = [
+        r.inputs
+        for r in pulumi_mocks.resources
+        if r.typ == "aws:vpc/securityGroupEgressRule:SecurityGroupEgressRule"
+    ]
+    assert len(ingress) == len(egress) == 1
+    assert ingress[0]["securityGroupId"] == "mate-shared-database-security-group-id"
+    assert ingress[0]["referencedSecurityGroupId"] == "test-vpn-security-group-id"
+    assert egress[0]["securityGroupId"] == "test-vpn-security-group-id"
+    assert egress[0]["referencedSecurityGroupId"] == "mate-shared-database-security-group-id"
+    for rule in ingress + egress:
+        assert rule["ipProtocol"] == "tcp"
+        assert rule["fromPort"] == rule["toPort"] == 5432
+        assert "cidrIpv4" not in rule and "cidrIpv6" not in rule

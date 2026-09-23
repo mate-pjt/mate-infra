@@ -9,7 +9,7 @@ import pulumi
 import pytest
 
 from mate_infra.components.vpn import WireGuardGateway, _build_user_data
-from mate_infra.config import VpnConfig, VpnPeerConfig
+from mate_infra.config.vpn import VpnConfig, VpnPeerConfig
 from mate_infra.context import DeploymentContext
 
 PEER_PUBLIC_KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
@@ -44,7 +44,7 @@ def _vpn_config(instance_type: str = "t4g.nano") -> VpnConfig:
 @pulumi.runtime.test
 def _deploy_vpn(instance_type: str = "t4g.nano") -> None:
     """테스트용 Pulumi 런타임에서 WireGuard 게이트웨이를 생성"""
-    context = DeploymentContext.create(
+    context = DeploymentContext(
         stack="shared",
         region="ap-northeast-2",
     )
@@ -57,7 +57,6 @@ def _deploy_vpn(instance_type: str = "t4g.nano") -> None:
         vpc_cidr="10.50.0.0/16",
         vpc_id="test-vpc-id",
         public_subnet_id="test-public-subnet-id",
-        database_security_group_id="test-database-security-group-id",
     )
 
 
@@ -134,18 +133,6 @@ def test_vpn_gateway_uses_minimum_network_access(pulumi_mocks, instance_type: st
     assert wireguard_ingress.inputs["fromPort"] == 51820
     assert wireguard_ingress.inputs["toPort"] == 51820
 
-    database_ingress = _resource_named(
-        resources,
-        "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule",
-        "mate-shared-vpn-database-ingress",
-    )
-    assert database_ingress.inputs["securityGroupId"] == ("test-database-security-group-id")
-    assert database_ingress.inputs["referencedSecurityGroupId"] == (
-        "mate-shared-vpn-security-group-id"
-    )
-    assert database_ingress.inputs["fromPort"] == 5432
-    assert database_ingress.inputs["toPort"] == 5432
-
     instance = _resource_named(
         resources,
         "aws:ec2/instance:Instance",
@@ -199,7 +186,7 @@ def test_wireguard_peer_forwarding_is_limited_to_mac_test_database() -> None:
     user_data = _build_user_data(
         config=_vpn_config(),
         region="ap-northeast-2",
-        server_private_key_parameter_name="/mate/shared/vpn/server-private-key",
+        private_key_parameter_name="/mate/shared/vpn/server-private-key",
         vpc_cidr="10.50.0.0/16",
     )
     up = [
@@ -235,7 +222,7 @@ def test_wireguard_bootstrap_script_has_valid_bash_syntax() -> None:
     user_data = _build_user_data(
         config=_vpn_config(),
         region="ap-northeast-2",
-        server_private_key_parameter_name=("/mate/shared/vpn/server-private-key"),
+        private_key_parameter_name=("/mate/shared/vpn/server-private-key"),
         vpc_cidr="10.50.0.0/16",
     )
 

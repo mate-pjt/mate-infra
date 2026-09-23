@@ -1,15 +1,8 @@
 config:
-  edge:enabled: true
-  edge:accountId: 843cd37d158e717775a6c3b9d24187d6
-  edge:zoneId: 5d1c9dcd6c81aae90da1b854882e9474
-  edge:domain: mate-bid.com
-  edge:publishTestApi: true
-  edge:publishProdApi: false
+  # Cloudflare API 인증: 기존 shared 스택의 암호화된 설정
+  cloudflare:apiToken:
+    secure: AAABAHtYn3jcfB8/WGze6sAx3bJk5vUymZ7m0cnIt5/e/BYEzTUHd4eC9ju4HrG+Mhc2T9juo0mPYVeGq3GXRykJkEtQYGPMt+VnyxGaYeVznvI0eQ==
   aws:region: ap-northeast-2
-  identity:enabled: "true"
-  identity:caCertificatePath: certificates/mate-root-ca.crt.pem
-  email:enabled: "true"
-  email:address: team.matespace@gmail.com
   network:vpcCidr: 10.50.0.0/16
   network:availabilityZones:
     - ap-northeast-2a
@@ -18,21 +11,13 @@ config:
   network:databaseSubnetCidrs:
     - 10.50.10.0/24
     - 10.50.11.0/24
-  database:databaseName: mate_prod
-  database:engineVersion: "16.15"
-  database:instanceClass: db.t4g.micro
-  database:allocatedStorage: "20"
-  database:maxAllocatedStorage: "100"
-  database:backupRetentionDays: "1"
-  database:multiAz: "false"
-  database:deletionProtection: "true"
-  storage:archiveStorageClass: GLACIER_IR
-  storage:abortIncompleteMultipartUploadDays: "7"
   vpn:instanceType: t4g.micro
   vpn:amiId: ami-034081fee4d2f6678
   vpn:wireguardCidr: 10.60.0.0/24
   vpn:serverAddress: 10.60.0.1/24
-  vpn:listenPort: "51820"
+  vpn:listenPort: 51820
+  vpn:serverPrivateKey:
+    secure: AAABAOVMAqGqUwQrmx8R4VwRdjIhZsGiq7Y4pMJd2wi+g698yssDIjpqmNB9t1Dvkky/FJIBf+HCv2t3wNteij8zfb8iLaXdqbizTA==
   vpn:peers:
     - name: mate-service
       address: 10.60.0.2/32
@@ -40,7 +25,10 @@ config:
     - name: sanghoon-mac
       address: 10.60.0.3/32
       publicKey: GS1q29cvV9hnnpXk1PLBayqfmrz26tbSpAyB54PZjgY=
-  vpn:serverPrivateKey:
-    secure: AAABAOVMAqGqUwQrmx8R4VwRdjIhZsGiq7Y4pMJd2wi+g698yssDIjpqmNB9t1Dvkky/FJIBf+HCv2t3wNteij8zfb8iLaXdqbizTA==
-  cloudflare:apiToken:
-    secure: AAABAHtYn3jcfB8/WGze6sAx3bJk5vUymZ7m0cnIt5/e/BYEzTUHd4eC9ju4HrG+Mhc2T9juo0mPYVeGq3GXRykJkEtQYGPMt+VnyxGaYeVznvI0eQ==
+  identity:caCertificatePath: certificates/mate-root-ca.crt.pem
+  # Cloudflare: 도메인과 외부 접속 설정
+  edge:accountId: 843cd37d158e717775a6c3b9d24187d6
+  edge:zoneId: 5d1c9dcd6c81aae90da1b854882e9474
+  edge:domain: mate-bid.com
+  edge:publishTestApi: true
+  edge:publishProdApi: false

@@ -44,11 +44,16 @@ def test_infrastructure_images_are_pinned_and_tunnel_token_is_file():
     assert tunnel["profiles"] == ["edge"]
 
 
-def test_mailpit_is_loopback_only_and_only_test_backend_trusts_it():
+def test_mailpit_is_loopback_and_vpn_only_and_only_test_backend_trusts_it():
     document = compose("test-mailpit")
     mailpit = document["services"]["mailpit"]
-    assert mailpit["ports"] == ["127.0.0.1:1025:1025", "127.0.0.1:8025:8025"]
-    # 기본 bridge 네트워크를 사용하여 loopback 포트 매핑이 실제 생성되도록 한다.
+    assert mailpit["ports"] == [
+        "127.0.0.1:1025:1025",
+        "127.0.0.1:8025:8025",
+        "10.60.0.2:1025:1025",
+        "10.60.0.2:8025:8025",
+    ]
+    # 기본 bridge 네트워크를 사용하여 명시한 주소의 포트 매핑을 생성한다.
     assert "networks" not in mailpit
     assert "networks" not in document
     assert mailpit["environment"] == {"MP_MAX_MESSAGES": "500", "MP_DATABASE": "/data/mailpit.db"}
@@ -56,7 +61,8 @@ def test_mailpit_is_loopback_only_and_only_test_backend_trusts_it():
     assert mailpit["cap_drop"] == ["ALL"]
     assert mailpit["read_only"] is True
     assert compose("backend-test")["services"]["backend"]["environment"] == {
-        "MATE_RUNTIME_MAILPIT_HOST": "127.0.0.1",
+        "SPRING_FLYWAY_ENABLED": "true",
+        "MATE_RUNTIME_MAILPIT_HOST": "10.60.0.2",
         "MATE_RUNTIME_MAILPIT_PORT": "1025",
     }
     assert not any(
@@ -97,9 +103,6 @@ def test_runtime_preserves_public_deployment_guards_and_aws_identity():
         r"--server.tomcat.remoteip.internal-proxies=127\.0\.0\.1",
         "--mate.auth.http.trusted-proxy-cidrs=127.0.0.1/32",
         "--mate.internal-api.token-required=true",
-        "--spring.flyway.enabled=${BACKEND_FLYWAY_ENABLED:?}",
-        "--spring.datasource.hikari.maximum-pool-size=${BACKEND_MAX_POOL_SIZE:?}",
-        "--spring.datasource.hikari.minimum-idle=${BACKEND_MIN_IDLE:?}",
     ]
     assert "SPRING_CONFIG_ADDITIONAL_LOCATION" not in backend["environment"]
     assert "SPRING_CONFIG_IMPORT" not in backend["environment"]
@@ -156,3 +159,15 @@ def test_test_database_uses_one_non_admin_role():
     assert "mate_test_migrator" not in sql
     assert "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS" in sql
     assert "GRANT USAGE, CREATE ON SCHEMA public TO mate_test_app" in sql
+
+
+def test_prod_database_app_can_run_flyway_without_admin_role():
+    sql = (ROOT / "ops/database/prod-roles.sql").read_text()
+    assert sql.count("CREATE ROLE") == 1
+    assert (
+        "CREATE ROLE mate_prod_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+        in sql
+    )
+    assert "GRANT USAGE, CREATE ON SCHEMA public TO mate_prod_app" in sql
+    assert "GRANT CONNECT, CREATE, TEMPORARY ON DATABASE mate_prod TO mate_prod_app" in sql
+    assert "DROP ROLE" not in sql

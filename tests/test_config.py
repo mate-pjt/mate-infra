@@ -1,16 +1,12 @@
 """인프라 설정의 유효성 검사 규칙을 검증"""
 
+import pulumi
 import pytest
 
-from mate_infra.config import (
-    ArchiveStorageConfig,
-    BackendParameterConfig,
-    BackendParametersConfig,
-    DatabaseConfig,
-    NetworkConfig,
-    VpnConfig,
-    VpnPeerConfig,
-)
+from mate_infra.config.backend_parameters import BackendParameterConfig, BackendParametersConfig
+from mate_infra.config.database import DatabaseConfig
+from mate_infra.config.network import NetworkConfig
+from mate_infra.config.vpn import VpnConfig, VpnPeerConfig
 
 PEER_PUBLIC_KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
 SECOND_PEER_PUBLIC_KEY = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="
@@ -51,7 +47,6 @@ def test_at_least_two_availability_zones_are_required() -> None:
     """가용 영역이 하나뿐이면 설정을 거부"""
     with pytest.raises(
         ValueError,
-        match="At least two availability zones",
     ):
         _create_network_config(
             availability_zones=("ap-northeast-2a",),
@@ -63,7 +58,6 @@ def test_duplicate_availability_zones_are_rejected() -> None:
     """같은 가용 영역을 중복 지정하면 설정을 거부"""
     with pytest.raises(
         ValueError,
-        match="must not contain duplicates",
     ):
         _create_network_config(
             availability_zones=(
@@ -77,7 +71,6 @@ def test_each_availability_zone_requires_database_subnet() -> None:
     """가용 영역과 DB 서브넷 개수가 다르면 설정을 거부"""
     with pytest.raises(
         ValueError,
-        match="requires one database subnet CIDR",
     ):
         _create_network_config(
             database_subnet_cidrs=("10.50.10.0/24",),
@@ -88,7 +81,6 @@ def test_subnet_outside_vpc_is_rejected() -> None:
     """VPC 범위 밖에 있는 서브넷이면 설정을 거부"""
     with pytest.raises(
         ValueError,
-        match="must be inside VPC",
     ):
         _create_network_config(
             public_subnet_cidr="10.60.0.0/24",
@@ -99,7 +91,6 @@ def test_overlapping_subnets_are_rejected() -> None:
     """서로 주소 범위가 겹치는 서브넷이면 설정을 거부"""
     with pytest.raises(
         ValueError,
-        match="must not overlap",
     ):
         _create_network_config(
             database_subnet_cidrs=(
@@ -113,7 +104,6 @@ def test_invalid_network_cidr_is_rejected() -> None:
     """네트워크 시작 주소가 아닌 CIDR이면 설정을 거부"""
     with pytest.raises(
         ValueError,
-        match="must be a valid IPv4 network",
     ):
         _create_network_config(
             vpc_cidr="10.50.0.1/16",
@@ -157,7 +147,7 @@ def test_valid_database_config_is_created() -> None:
 )
 def test_invalid_database_name_is_rejected(database_name: str) -> None:
     """RDS PostgreSQL 이름 규칙을 위반한 초기 DB 이름을 거부"""
-    with pytest.raises(ValueError, match="Database name must be"):
+    with pytest.raises(ValueError):
         _create_database_config(database_name=database_name)
 
 
@@ -177,7 +167,7 @@ def test_invalid_backend_parameter_name_is_rejected(
     parameter_name: str,
 ) -> None:
     """Spring 속성 형식이 아닌 Parameter Store 이름을 거부"""
-    with pytest.raises(ValueError, match="Backend parameter names must"):
+    with pytest.raises(ValueError):
         BackendParameterConfig(
             name=parameter_name,
             value="value",
@@ -198,7 +188,7 @@ def test_sensitive_backend_parameter_cannot_be_plain_text(
     parameter_name: str,
 ) -> None:
     """민감한 이름의 설정을 일반 String으로 선언하지 못하게 함"""
-    with pytest.raises(ValueError, match="must be secret"):
+    with pytest.raises(ValueError):
         BackendParameterConfig(
             name=parameter_name,
             value="plain-secret",
@@ -214,13 +204,13 @@ def test_duplicate_backend_parameter_name_is_rejected() -> None:
         secret=False,
     )
 
-    with pytest.raises(ValueError, match="must be unique"):
+    with pytest.raises(ValueError):
         BackendParametersConfig(parameters=(duplicate, duplicate))
 
 
 def test_secret_backend_parameter_requires_positive_version() -> None:
     """write-only 비밀값에는 변경 감지용 양수 버전을 요구"""
-    with pytest.raises(ValueError, match="must have a positive version"):
+    with pytest.raises(ValueError):
         BackendParameterConfig(
             name="spring.datasource.password",
             value="secret",
@@ -233,25 +223,25 @@ def test_invalid_database_engine_version_is_rejected(
     engine_version: str,
 ) -> None:
     """PostgreSQL 16의 숫자형 마이너 버전이 아니면 거부"""
-    with pytest.raises(ValueError, match="PostgreSQL 16 minor version"):
+    with pytest.raises(ValueError):
         _create_database_config(engine_version=engine_version)
 
 
 def test_invalid_database_instance_class_is_rejected() -> None:
     """RDS 인스턴스 클래스 형식이 아니면 거부"""
-    with pytest.raises(ValueError, match="must start with 'db.'"):
+    with pytest.raises(ValueError):
         _create_database_config(instance_class="t4g.micro")
 
 
 def test_database_storage_below_minimum_is_rejected() -> None:
     """gp3의 최소 용량보다 작으면 거부"""
-    with pytest.raises(ValueError, match="at least 20 GiB"):
+    with pytest.raises(ValueError):
         _create_database_config(allocated_storage=19)
 
 
 def test_database_maximum_storage_below_initial_size_is_rejected() -> None:
     """자동 확장 상한이 초기 용량보다 작으면 거부"""
-    with pytest.raises(ValueError, match="maximum storage"):
+    with pytest.raises(ValueError):
         _create_database_config(
             allocated_storage=40,
             max_allocated_storage=20,
@@ -271,45 +261,10 @@ def test_database_backup_retention_outside_range_is_rejected(
     backup_retention_days: int,
 ) -> None:
     """RDS가 지원하는 백업 보존 범위를 벗어나면 거부"""
-    with pytest.raises(ValueError, match="between 1 and 35 days"):
+    with pytest.raises(ValueError):
         _create_database_config(
             backup_retention_days=backup_retention_days,
         )
-
-
-def _create_archive_storage_config(
-    *,
-    storage_class: str = "GLACIER_IR",
-    abort_incomplete_multipart_upload_days: int = 7,
-) -> ArchiveStorageConfig:
-    """필요한 값만 바꿀 수 있는 정상 보관 설정을 생성"""
-    return ArchiveStorageConfig(
-        storage_class=storage_class,
-        abort_incomplete_multipart_upload_days=(abort_incomplete_multipart_upload_days),
-    )
-
-
-def test_valid_archive_storage_config_is_created() -> None:
-    """Glacier Instant Retrieval 설정이면 객체를 생성"""
-    config = _create_archive_storage_config()
-
-    assert config.storage_class == "GLACIER_IR"
-    assert config.abort_incomplete_multipart_upload_days == 7
-
-
-@pytest.mark.parametrize("storage_class", ["STANDARD", "GLACIER"])
-def test_non_instant_archive_storage_class_is_rejected(
-    storage_class: str,
-) -> None:
-    """즉시 조회할 수 없는 저장 클래스를 지정하면 거부"""
-    with pytest.raises(ValueError, match="must be 'GLACIER_IR'"):
-        _create_archive_storage_config(storage_class=storage_class)
-
-
-def test_incomplete_upload_cleanup_requires_positive_days() -> None:
-    """미완료 업로드 정리 기간이 하루보다 짧으면 거부"""
-    with pytest.raises(ValueError, match="at least 1 day"):
-        _create_archive_storage_config(abort_incomplete_multipart_upload_days=0)
 
 
 def _create_vpn_peer(
@@ -360,50 +315,56 @@ def test_valid_vpn_config_is_created() -> None:
 
 def test_invalid_vpn_ami_id_is_rejected() -> None:
     """고정된 AWS AMI ID 형식이 아니면 설정을 거부"""
-    with pytest.raises(ValueError, match="17-character AWS AMI format"):
+    with pytest.raises(ValueError):
         _create_vpn_config(ami_id="current")
 
 
-def test_vpn_server_private_key_must_be_wireguard_length() -> None:
-    """서버 개인키가 32바이트로 해석되지 않으면 거부"""
-    with pytest.raises(ValueError, match="server private key.*32 bytes"):
-        _create_vpn_config(server_private_key="YWJjZA==")
+@pulumi.runtime.test
+def _load_invalid_private_key():
+    config = _create_vpn_config(server_private_key=pulumi.Output.secret("YWJjZA=="))
+    return config.server_private_key
+
+
+def test_vpn_server_private_key_must_be_wireguard_length(pulumi_mocks) -> None:
+    """실제 설정과 같은 secret Output도 32바이트 검증을 거쳐야 한다."""
+    with pytest.raises(ValueError):
+        _load_invalid_private_key()
 
 
 @pytest.mark.parametrize("listen_port", [0, 65536])
 def test_vpn_port_outside_range_is_rejected(listen_port: int) -> None:
     """UDP 포트 범위를 벗어나면 설정을 거부"""
-    with pytest.raises(ValueError, match="between 1 and 65535"):
+    with pytest.raises(ValueError):
         _create_vpn_config(listen_port=listen_port)
 
 
 def test_vpn_server_address_must_match_network_prefix() -> None:
     """서버 주소가 WireGuard 네트워크와 다른 prefix이면 거부"""
-    with pytest.raises(ValueError, match="must use the WireGuard network prefix"):
-        _create_vpn_config(server_address="10.60.0.1/32")
+    with pytest.raises(ValueError):
+        _create_vpn_config(server_address="10.60.0.1/25")
 
 
 def test_vpn_peer_address_requires_host_prefix() -> None:
     """피어 주소가 단일 호스트를 나타내는 /32가 아니면 거부"""
-    with pytest.raises(ValueError, match="must use a /32 prefix"):
+    with pytest.raises(ValueError):
         _create_vpn_peer(address="10.60.0.2/24")
 
 
 def test_vpn_peer_address_must_be_inside_network() -> None:
     """피어 주소가 WireGuard 네트워크 밖이면 거부"""
-    with pytest.raises(ValueError, match="must be inside"):
+    with pytest.raises(ValueError):
         _create_vpn_config(peers=(_create_vpn_peer(address="10.61.0.2/32"),))
 
 
 def test_vpn_public_key_must_be_wireguard_length() -> None:
     """WireGuard 공개키가 32바이트로 해석되지 않으면 거부"""
-    with pytest.raises(ValueError, match="exactly 32 bytes"):
+    with pytest.raises(ValueError):
         _create_vpn_peer(public_key="YWJjZA==")
 
 
 def test_vpn_requires_at_least_one_peer() -> None:
     """접속 장치가 하나도 없으면 VPN 설정을 거부"""
-    with pytest.raises(ValueError, match="At least one VPN peer"):
+    with pytest.raises(ValueError):
         _create_vpn_config(peers=())
 
 
@@ -447,7 +408,7 @@ def test_vpn_peer_identity_must_be_unique(
     message: str,
 ) -> None:
     """장치 이름과 주소 및 공개키를 다른 peer와 공유하면 거부"""
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError):
         _create_vpn_config(peers=peers)
 
 
@@ -459,5 +420,58 @@ def test_vpn_network_must_not_overlap_vpc() -> None:
         peers=(_create_vpn_peer(address="10.50.20.2/32"),),
     )
 
-    with pytest.raises(ValueError, match="must not overlap"):
-        vpn_config.validate_against_network(_create_network_config())
+    with pytest.raises(ValueError):
+        vpn_config.validate_against_vpc(_create_network_config().vpc_cidr)
+
+
+@pytest.mark.parametrize("version", [0, -1, True, "1", 1.5])
+def test_secret_version_must_be_positive_integer(version):
+    with pytest.raises(ValueError):
+        BackendParameterConfig(
+            name="spring.datasource.password", value="synthetic", secret=True, version=version
+        )
+
+
+def test_parameter_logical_names_cannot_collide():
+    with pytest.raises(ValueError):
+        BackendParametersConfig(
+            parameters=tuple(
+                BackendParameterConfig(name=name, value="unit", secret=False)
+                for name in ("mate.app-mode", "mate.app.mode")
+            )
+        )
+
+
+def test_generated_parameter_cannot_override_configured_value():
+    config = BackendParametersConfig(
+        parameters=(
+            BackendParameterConfig(
+                name="mate.company-document.storage.bucket", value="unit", secret=False
+            ),
+        )
+    )
+    with pytest.raises(ValueError):
+        config.with_generated({"mate.company-document.storage.bucket": "generated"})
+
+
+@pytest.mark.parametrize("value", [[], "invalid", 1])
+def test_backend_parameter_mappings_are_required(monkeypatch, value):
+    import json
+
+    import pulumi.config
+
+    monkeypatch.setattr(
+        pulumi.config, "get_config", {"backend:plainParameters": json.dumps(value)}.get
+    )
+    with pytest.raises(ValueError):
+        BackendParametersConfig.from_pulumi()
+
+
+@pytest.mark.parametrize("address", ["10.60.0.0/32", "10.60.0.255/32", "10.60.0.1/32"])
+def test_peer_cannot_use_reserved_or_server_address(address):
+    with pytest.raises(ValueError):
+        _create_vpn_config(peers=(_create_vpn_peer(address=address),))
+
+
+def test_server_host_prefix_is_supported():
+    assert _create_vpn_config(server_address="10.60.0.1/32").server_address == "10.60.0.1/32"

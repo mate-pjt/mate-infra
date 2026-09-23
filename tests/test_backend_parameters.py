@@ -1,21 +1,18 @@
 """Pulumi Mock으로 환경별 백엔드 Parameter Store 구성을 검증"""
 
-from pathlib import Path
-from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pulumi
-import yaml
 
 from mate_infra.components.backend_parameters import BackendParameters
-from mate_infra.config import BackendParameterConfig, BackendParametersConfig
+from mate_infra.config.backend_parameters import BackendParameterConfig, BackendParametersConfig
 from mate_infra.context import DeploymentContext
 
 
 @pulumi.runtime.test
 def _deploy_backend_parameters() -> None:
     """테스트용 Pulumi 런타임에서 일반값과 암호화 값을 생성"""
-    context = DeploymentContext.create(
+    context = DeploymentContext(
         stack="test",
         region="ap-northeast-2",
     )
@@ -84,42 +81,31 @@ def test_backend_parameters_use_spring_names_and_safe_types(
 def _deploy_prod_parameters(config: BackendParametersConfig) -> None:
     BackendParameters(
         "mate-prod-backend-parameters",
-        context=DeploymentContext.create(stack="prod", region="ap-northeast-2"),
+        context=DeploymentContext(stack="prod", region="ap-northeast-2"),
         config=config,
     )
 
 
 def test_prod_database_config_publishes_app_only_with_verified_tls(pulumi_mocks, monkeypatch):
-    """실제 운영 스택 설정을 읽되, 비밀값과 AWS 호출은 mock으로 검증한다."""
-    values = yaml.safe_load((Path(__file__).resolve().parents[1] / "Pulumi.prod.yaml").read_text())[
-        "config"
-    ]
-    source = Mock()
-    source.get_object.side_effect = lambda name: values.get(f"backend:{name}")
+    """새 진입점에서 생성한 DB URL과 일반 앱 사용자만 전달되는지 확인한다."""
+    from stack_settings import run_stack
 
-    def fake_secret(name):
-        assert name in values["backend:secretParameterVersions"]
-        return pulumi.Output.secret("fake-test-value-not-a-real-credential")
-
-    source.require_secret.side_effect = fake_secret
-    with monkeypatch.context() as patch:
-        patch.setattr(pulumi, "Config", lambda namespace: source)
-        config = BackendParametersConfig.from_pulumi()
-    _deploy_prod_parameters(config)
-
+    run_stack(monkeypatch, "prod")
     parameters = {
         resource.inputs["name"]: resource.inputs
         for resource in pulumi_mocks.resources
         if resource.typ == "aws:ssm/parameter:Parameter"
     }
     prefix = "/mate/prod/backend/"
-    username = parameters[prefix + "spring.datasource.username"]
-    assert username["type"] == "String"
-    assert username["value"]["value"] == "mate_prod_app"
-    url = parameters[prefix + "spring.datasource.url"]["value"]["value"]
-    parsed = urlsplit(url.removeprefix("jdbc:"))
+
+    def plain(name):
+        value = parameters[prefix + name]["value"]
+        return value["value"] if isinstance(value, dict) else value
+
+    assert plain("spring.datasource.username") == "mate_prod_app"
+    parsed = urlsplit(plain("spring.datasource.url").removeprefix("jdbc:"))
     assert parsed.scheme == "postgresql" and parsed.path == "/mate_prod"
-    assert parsed.hostname == ("mate-shared-postgres.cpuwu4ck845d.ap-northeast-2.rds.amazonaws.com")
+    assert parsed.hostname == "mate-prod-database-instance.example.internal"
     assert parsed.port == 5432 and parsed.username is None and parsed.password is None
     assert parse_qs(parsed.query) == {
         "sslmode": ["verify-full"],
@@ -127,9 +113,6 @@ def test_prod_database_config_publishes_app_only_with_verified_tls(pulumi_mocks,
     }
     password = parameters[prefix + "spring.datasource.password"]
     assert password["type"] == "SecureString" and password["tier"] == "Standard"
-    assert password["valueWoVersion"] >= 1
+    assert password["valueWoVersion"] == 1
     assert "value" not in password and "insecureValue" not in password
     assert not any("migrator" in name.lower() or "master" in name.lower() for name in parameters)
-    assert all(
-        "migrator" not in call.args[0].lower() for call in source.require_secret.call_args_list
-    )

@@ -16,7 +16,7 @@ from mate_infra.components.identity import (
     runtime_permission_policy,
     runtime_trust_policy,
 )
-from mate_infra.config.identity import IdentityConfig, RuntimeConfig, validate_ca_certificate
+from mate_infra.config.identity import IdentityConfig, RuntimeConfig
 from mate_infra.context import DeploymentContext
 
 ANCHOR = "arn:aws:rolesanywhere:ap-northeast-2:123456789012:trust-anchor/test-anchor"
@@ -45,11 +45,16 @@ def ca():
     return certificate.public_bytes(serialization.Encoding.PEM)
 
 
-def test_ca_validation_rejects_private_keys_and_multiple_certificates(ca):
-    validate_ca_certificate(ca.decode())
-    for value in ("-----BEGIN PRIVATE KEY-----", ca.decode() * 2, "not a cert"):
-        with pytest.raises(ValueError):
-            validate_ca_certificate(value)
+@pytest.mark.parametrize("invalid_kind", ["private-key", "multiple-certificates", "invalid-pem"])
+def test_ca_validation_rejects_private_keys_and_multiple_certificates(ca, invalid_kind):
+    IdentityConfig(ca.decode())
+    values = {
+        "private-key": "-----BEGIN PRIVATE KEY-----",
+        "multiple-certificates": ca.decode() * 2,
+        "invalid-pem": "not a cert",
+    }
+    with pytest.raises(ValueError):
+        IdentityConfig(values[invalid_kind])
 
 
 @pytest.mark.parametrize("environment", ["test", "prod"])
@@ -66,42 +71,42 @@ def test_role_trust_is_bound_to_ca_account_and_exact_identity(environment):
 
 
 @pytest.mark.parametrize("environment", ["test", "prod"])
-def test_runtime_can_only_read_own_parameters_and_upload_public_archives(environment):
+def test_runtime_can_only_read_own_parameters_and_manage_only_document_prefixes(environment):
     policy = json.loads(
         runtime_permission_policy(
             environment=environment,
             region="ap-northeast-2",
             account_id="123456789012",
-            archive_arn=f"arn:aws:s3:::mate-{environment}-archive",
+            document_arn=f"arn:aws:s3:::mate-{environment}-documents",
         )
     )
     text = json.dumps(policy)
     assert "secretsmanager" not in text
     assert "iam:" not in text
     assert "ssm:Put" not in text
-    assert "s3:Delete" not in text
     assert "ssm:GetParameterHistory" not in text
     for statement in policy["Statement"]:
         assert statement["Resource"] != "*"
     assert policy["Statement"][0]["Resource"].endswith(f"/mate/{environment}/backend/*")
-    assert policy["Statement"][1]["Condition"] == {
-        "StringEquals": {"s3:x-amz-storage-class": "GLACIER_IR"}
-    }
+    assert policy["Statement"][1]["Resource"] == [
+        f"arn:aws:s3:::mate-{environment}-documents/quarantine/company-documents/*",
+        f"arn:aws:s3:::mate-{environment}-documents/managed/company-documents/*",
+    ]
 
 
 @pulumi.runtime.test
 def deploy_identity(cert):
     trust = WorkloadTrust(
         "test-trust",
-        context=DeploymentContext.create(stack="shared", region="ap-northeast-2"),
+        context=DeploymentContext(stack="shared", region="ap-northeast-2"),
         config=IdentityConfig(cert.decode()),
     )
     identity = RuntimeIdentity(
         "test-runtime",
-        context=DeploymentContext.create(stack="test", region="ap-northeast-2"),
-        config=RuntimeConfig("example-org/mate-infra/shared"),
+        context=DeploymentContext(stack="test", region="ap-northeast-2"),
+        config=RuntimeConfig("example-org/mate-infra/shared", session_seconds=3600),
         anchor_arn=trust.arn,
-        archive_arn="arn:aws:s3:::test-archive",
+        document_arn="arn:aws:s3:::test-documents",
     )
     return identity.profile_arn.apply(lambda arn: assert_profile_arn(arn))
 

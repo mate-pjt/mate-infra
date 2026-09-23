@@ -1,76 +1,76 @@
-"""VPC와 서브넷에 사용하는 Pulumi 설정을 관리"""
-
 from dataclasses import dataclass
-from itertools import combinations
+from ipaddress import IPv4Network
 
 import pulumi
-
-from mate_infra.config.validation import (
-    parse_ipv4_network,
-    require_string_list,
-)
 
 
 @dataclass(frozen=True)
 class NetworkConfig:
-    """shared 스택의 VPC와 서브넷 설정을 보관"""
-
     vpc_cidr: str
-    availability_zones: tuple[str, ...]
+    availability_zones: list[str]
     public_subnet_cidr: str
-    database_subnet_cidrs: tuple[str, ...]
+    database_subnet_cidrs: list[str]
+
+    def __post_init__(self) -> None:
+        network = IPv4Network(self.vpc_cidr)
+
+        if not 16 <= network.prefixlen <= 28:
+            raise ValueError("VPC IPv4 CIDR은 /16부터 /28 사이어야 합니다.")
+
+        if len(self.availability_zones) < 2:
+            raise ValueError("가용 영역은 두 개 이상 필요합니다.")
+
+        if any(not isinstance(zone, str) or not zone.strip() for zone in self.availability_zones):
+            raise ValueError("가용 영역 이름은 비어 있지 않은 문자열이어야 합니다.")
+
+        if len(set(self.availability_zones)) != len(self.availability_zones):
+            raise ValueError("가용 영역은 중복될 수 없습니다.")
+
+        public_subnet = IPv4Network(self.public_subnet_cidr)
+
+        if not 16 <= public_subnet.prefixlen <= 28:
+            raise ValueError("서브넷 IPv4 CIDR은 /16부터 /28 사이여야 합니다.")
+
+        if not public_subnet.subnet_of(network):
+            raise ValueError("공개 서브넷은 VPC 주소 범위 안에 있어야 합니다.")
+
+        if len(self.database_subnet_cidrs) != len(self.availability_zones):
+            raise ValueError("DB 서브넷 수와 가용 영역 수가 같아야 합니다.")
+
+        used_subnets = [public_subnet]
+
+        for cidr in self.database_subnet_cidrs:
+            subnet = IPv4Network(cidr)
+
+            if not 16 <= subnet.prefixlen <= 28:
+                raise ValueError("DB 서브넷 IPv4 CIDR은 /16부터 /28 사이여야 합니다.")
+
+            if not subnet.subnet_of(network):
+                raise ValueError("DB 서브넷은 VPC 주소 범위 안에 있어야 합니다.")
+
+            if any(subnet.overlaps(existing) for existing in used_subnets):
+                raise ValueError("서브넷 주소 범위가 서로 겹치면 안 됩니다.")
+
+            used_subnets.append(subnet)
 
     @classmethod
-    def from_pulumi(cls) -> NetworkConfig:
-        """Pulumi 설정에서 NetworkConfig를 생성"""
+    def from_pulumi(cls) -> "NetworkConfig":
         config = pulumi.Config("network")
+
+        zones = config.require_object("availabilityZones")
+        if not isinstance(zones, list):
+            raise ValueError("availabilityZones는 목록이어야 합니다.")
+
+        database_cidrs = config.require_object("databaseSubnetCidrs")
+
+        if not isinstance(database_cidrs, list) or not all(
+            isinstance(cidr, str) for cidr in database_cidrs
+        ):
+            raise ValueError("databaseSubnetCidrs는 문자열 목록이어야 합니다.")
 
         return cls(
             vpc_cidr=config.require("vpcCidr"),
-            availability_zones=require_string_list(
-                config,
-                "availabilityZones",
-            ),
+            availability_zones=zones,
             public_subnet_cidr=config.require("publicSubnetCidr"),
-            database_subnet_cidrs=require_string_list(
-                config,
-                "databaseSubnetCidrs",
-            ),
+            database_subnet_cidrs=database_cidrs,
         )
-
-    def __post_init__(self) -> None:
-        """객체 생성 직후 네트워크 설정 사이의 관계를 검증"""
-        if len(self.availability_zones) < 2:
-            raise ValueError("At least two availability zones are required.")
-
-        if len(set(self.availability_zones)) != len(self.availability_zones):
-            raise ValueError("Availability zones must not contain duplicates.")
-
-        if len(self.database_subnet_cidrs) != len(self.availability_zones):
-            raise ValueError("Each availability zone requires one database subnet CIDR.")
-
-        vpc_network = parse_ipv4_network(
-            self.vpc_cidr,
-            "network:vpcCidr",
-        )
-        subnet_networks = [
-            parse_ipv4_network(
-                self.public_subnet_cidr,
-                "network:publicSubnetCidr",
-            ),
-            *[
-                parse_ipv4_network(
-                    cidr,
-                    "network:databaseSubnetCidrs",
-                )
-                for cidr in self.database_subnet_cidrs
-            ],
-        ]
-
-        for subnet in subnet_networks:
-            if not subnet.subnet_of(vpc_network):
-                raise ValueError(f"Subnet '{subnet}' must be inside VPC '{vpc_network}'.")
-
-        for first, second in combinations(subnet_networks, 2):
-            if first.overlaps(second):
-                raise ValueError(f"Subnets '{first}' and '{second}' must not overlap.")

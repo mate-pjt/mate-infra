@@ -195,6 +195,7 @@ dependencies = [
     { name = "cryptography" },
     { name = "pulumi" },
     { name = "pulumi-aws" },
+    { name = "pulumi-aws-native" },
     { name = "pulumi-cloudflare" },
 ]
 
@@ -210,6 +211,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=46,<47" },
     { name = "pulumi", specifier = ">=3.0.0,<4.0.0" },
     { name = "pulumi-aws", specifier = ">=7.0.0,<8.0.0" },
+    { name = "pulumi-aws-native", specifier = ">=1.79.0,<2" },
     { name = "pulumi-cloudflare", specifier = ">=6,<7" },
 ]
 
@@ -407,6 +409,20 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/a1/dd/b44c378f4577ff3a878f5adbb45925985233d0ec6aa752271aad64bcc454/pulumi_aws-7.44.0.tar.gz", hash = "sha256:af8188effda3dfc4eefd0085b13b5811fd91afedcb0eabbb8c2a5a8576fd43ba", size = 9492281, upload-time = "2026-08-28T17:53:44.227Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/08/87/8c8aa2547f497cce38a613d1c3a5a2a99fa377a1bb45687555cc8b101cb7/pulumi_aws-7.44.0-py3-none-any.whl", hash = "sha256:521860179c53220e546559ef1d8bc9b86553931e978b811a0c35a9b19e9dcdee", size = 12692014, upload-time = "2026-08-28T17:53:41.372Z" },
+]
+
+[[package]]
+name = "pulumi-aws-native"
+version = "1.80.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "parver" },
+    { name = "pulumi" },
+    { name = "semver" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9d/7e/82dd701fa8bd422bc37d40f3eb4de1e594c47e222d47e3128d25bdc3f300/pulumi_aws_native-1.80.0.tar.gz", hash = "sha256:d397a82c85955686a0c8a2f81686ec92bf733245915be572572419c09cf65b25", size = 9763436, upload-time = "2026-09-21T06:53:27.769Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2c/0a/46733194d1a13d051b403bb424126ec01313ed13ab25df519b5984090a02/pulumi_aws_native-1.80.0-py3-none-any.whl", hash = "sha256:66f0c8fcaae530876cf52cba4a478199951f1bd6b60a51011664122729512c85", size = 13905798, upload-time = "2026-09-21T06:53:25.054Z" },
 ]
 
 [[package]]

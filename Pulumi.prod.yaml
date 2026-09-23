@@ -1,14 +1,69 @@
 config:
+  # 운영 메일: SES 발신 신원과 Cloudflare 메일 DNS
+  aws-native:region: ap-northeast-2
+  aws-native:allowedAccountIds:
+    - "777171525176"
+  email:domain: mate-bid.com
+  edge:accountId: 843cd37d158e717775a6c3b9d24187d6
+  edge:zoneId: 5d1c9dcd6c81aae90da1b854882e9474
+  edge:domain: mate-bid.com
+  # 적용 전 Cloudflare 인증 필요: prod용 암호화 설정 또는 배포 환경에서 주입.
+  # shared의 cloudflare:apiToken 암호문은 이 스택으로 복사하지 않는다.
+  network:sharedStack: shoon95/mate-infra/shared
   aws:region: ap-northeast-2
-  runtime:enabled: true
+  database:databaseName: mate_prod
+  database:engineVersion: "16.15"
+  database:instanceClass: "db.t4g.micro"
+  database:allocatedStorage: "20"
+  database:maxAllocatedStorage: "100"
+  database:backupRetentionDays: "1"
+  database:multiAz: "false"
+  database:deletionProtection: "true"
+  storage:documentAllowedOrigins:
+    - https://mate-bid.com
+    - https://admin.mate-bid.com
+  # 백엔드의 AWS 실행 권한 설정
   runtime:sharedStack: shoon95/mate-infra/shared
-  runtime:sessionSeconds: 3600
+  runtime:sessionSeconds: "3600"
+  # 백엔드 일반 설정 — 버킷 이름과 운영 DB URL은 리소스 출력으로 생성
+  # 운영 인증·외부 API·메일·OCR 비밀값은 미설정: 테스트 키를 복사하지 않는다.
   backend:plainParameters:
-    spring.datasource.url: jdbc:postgresql://mate-shared-postgres.cpuwu4ck845d.ap-northeast-2.rds.amazonaws.com:5432/mate_prod?sslmode=verify-full&sslrootcert=/run/rds-ca-bundle.pem
+    mate.jwt.current-key.id: prod-v1
     spring.datasource.username: mate_prod_app
+    mate.auth.http.frontend-origin: https://mate-bid.com
+    mate.auth.google.redirect-uri: https://api.mate-bid.com/api/v1/auth/oauth/google/callback
+    mate.auth.google.client-id: 1078552875836-j6kb53e48sfotqlqqvi72q9utd1ru2ah.apps.googleusercontent.com
+    mate.company-document.ocr.base-url: http://10.60.0.2:8100
   backend:secretParameterVersions:
+    mate.jwt.current-key.base64-key: 1
+    mate.auth.oauth-security.encryption-key: 1
+    mate.notification-email.verification-key: 1
     spring.datasource.password: 1
+    mate.api.nara-market.service-key: 1
+    mate.business-verification.nara.service-key: 1
+    mate.business-verification.nts.service-key: 1
+    mate.auth.google.client-secret: 1
+    mate.company-document.ocr.internal-token: 1
+    mate.internal-api.ingestion-token: 1
   backend:spring.datasource.password:
     secure: AAABAIGxYl0hwKsVWMAoKnOZ6Ur8vQ0lkdeh5PAMGR1Mg4E3UFfRUg2SblHefRCPdrUkf9BjGtrj354Aw88LANf4FTdt6WWBD+yR
-  databaseBootstrap:migratorPassword:
-    secure: AAABACbgF2V4kPQtE68Wpry2j5UojbvQwtyjOYK3DAtiJqs7nyC17T3NzhnjAYs3PoLCs7hLYxJLGNB7Ahff+6m4TA2+cJbOOlTr
+  cloudflare:apiToken:
+    secure: AAABAKjOPOO25luxyfauIju+b3DedbASOTPF8hGW4bc1idH9Sndknqfa7swecJ2eBzJu3MST3qdkM7qVwsoulu8SYOJwLEHgSYyb+iCP8j7ITSpCpw==
+  backend:mate.api.nara-market.service-key:
+    secure: AAABAGYApUzX3FcTJ7B7zShaQz1gSMTU/d5Qvft1f7Fz6+y52SIsoWeFXUftTSWvNLFm1j1JQfABqpJXzMSPMMWapfdVhPCe/Iat7h+mXw8ZxbwzqfE9+O2xQU4b49CqA3bD5M1tuG7TGp8trjtLUKxdQseDfo1I
+  backend:mate.business-verification.nara.service-key:
+    secure: AAABADVkzSu2AJm7qCTO5uelsQD1Hqw7VACjQUD9rTu6x3c80Dk8GRcJFt+HbHkXuvO8yWiARAAuAo5AtMIWl4RLaF0vv9P335pivNn7lCEI9s6ui16ncmhf/KjfNmhY9d/2Jxt22KubxuBoFI57g6r9mNtesNcQ
+  backend:mate.business-verification.nts.service-key:
+    secure: AAABAFOffPYYivNf9efVBlG3iqLQw0mAKnzpRU2TPkZHZyoqmlGHQsQiCkyQOwpmKx8J9dmPfqKQpbAnZgOmARRaiT2gsF+XwPcpdk8t+vstGKHHPJ3gwh0/3PfB5VncCB7m1X1i4GUNpcszN5aTSfuuK1xVFUus
+  backend:mate.auth.google.client-secret:
+    secure: AAABAMF7fuicwwaze79QYm0T1G/p3mCkSYaCkXCXQBDXZNamzNOHkM02AWCEuHJzUwkoGS9Z9GSwfVpVKOoHM4a+wg==
+  backend:mate.jwt.current-key.base64-key:
+    secure: AAABAO1gPwlGK2z3Cvv+4IWfGaPvZII5bfGzWDzGA8tiCJiKEPIH/hYq1uCSfsSAB7F5JmH7pSxt6sBatMu+UO1Reb9ZBm+ZAl1tjQ==
+  backend:mate.auth.oauth-security.encryption-key:
+    secure: AAABABrllinLuURDAO0NngQugO45nfiQG6usSJcHcTVGzdEI+H7DYa+VkuNSfe5VHtFI6hvBFzeNYTchEYnU1LY76cOWV4r5nn+3DQ==
+  backend:mate.notification-email.verification-key:
+    secure: AAABAMa7Id118YsDsoyJ+YQarRq4NzLWWDwfcH8YWGFQwi7Nnglc5FzhU5hd5FzdHtoU8vFZtfx1hsDScH2ZVrX2RyGzpewWmnyiEQ==
+  backend:mate.company-document.ocr.internal-token:
+    secure: AAABAMlB7W+YDl5VPEhjcJxd8b6QmISarxbhYWI2gvh3ks9mVdWD5opzVc/QOd9R8CyZtj66TU0hJel0BGT9uA9/b950Q+V2QWLGbA==
+  backend:mate.internal-api.ingestion-token:
+    secure: AAABAFmyHWBNqpx5agYe56C+1FJVtvK66XJclksXWIYMBGc4m47yjwMn6d/DQNiFHygGk2dD5zrHmllDzkhikyOjap8QCQYeyV2nUw==

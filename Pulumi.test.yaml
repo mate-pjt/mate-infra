@@ -1,40 +1,28 @@
 config:
-  # ── 1. AWS 기본 설정 ──
   aws:region: ap-northeast-2
-
-  # ── 2. 백엔드의 AWS 실행 권한 (Roles Anywhere) ──
-  # 공통 스택의 CA 신뢰 정보를 참조하며, 임시 자격 증명 세션은 초 단위다.
-  runtime:enabled: "true"
-  runtime:sharedStack: shoon95/mate-infra/shared
-  runtime:sessionSeconds: "3600"
-
-  # ── 3. 문서 S3의 브라우저 접근 출처 (CORS) ──
-  # 백엔드 API의 CORS나 S3 접근 권한을 대신하는 설정은 아니다.
   storage:documentAllowedOrigins:
+    - https://dev.mate-bid.com
     - https://local.mate-bid.com:3000
     - http://localhost:3000
     - http://localhost:5173
-
-  # ── 4. 백엔드 일반 설정 → Parameter Store String ──
-  # /mate/test/backend/<설정 이름>에 게시한다.
-  # 127.0.0.1은 백엔드의 실행 네트워크 기준이며, Mac에서는 별도 연결 설정이 필요하다.
+    - https://admin.mate-bid.com
+  # 백엔드의 AWS 실행 권한 설정
+  runtime:sharedStack: shoon95/mate-infra/shared
+  runtime:sessionSeconds: "3600"
+  # 백엔드 일반 설정 — 버킷 이름과 운영 DB URL은 리소스 출력으로 생성
+  # OAuth 콜백·OCR 주소는 기존 VM 실행 기준 유지. Mac 실행 시 별도 재정의가 필요하다.
   backend:plainParameters:
     mate.notification-email.from: team.matespace@gmail.com
     mate.company-membership.invitation-mail.from: team.matespace@gmail.com
-    mate.company-document.storage.bucket: mate-test-documents-bucket-630f163
     mate.auth.http.frontend-origin: https://local.mate-bid.com:3000
     mate.jwt.current-key.id: test-20260914-v1
     mate.auth.google.client-id: 1078552875836-j6kb53e48sfotqlqqvi72q9utd1ru2ah.apps.googleusercontent.com
-    spring.datasource.url: jdbc:postgresql://127.0.0.1:15432/mate_test
+    spring.datasource.url: jdbc:postgresql://10.60.0.2:15432/mate_test
     spring.datasource.username: mate_test_app
-    spring.mail.host: 127.0.0.1
-    spring.mail.port: "1025"
-    mate.company-document.ocr.base-url: http://127.0.0.1:8100
+    spring.mail.host: 10.60.0.2
+    spring.mail.port: '1025'
+    mate.company-document.ocr.base-url: http://10.60.0.2:8100
     mate.auth.google.redirect-uri: https://api-test.mate-bid.com/api/v1/auth/oauth/google/callback
-
-  # ── 5. 비밀값의 쓰기 전용 입력 변경 번호 ──
-  # 아래 암호화 비밀값을 교체할 때 대응하는 번호도 증가시킨다.
-  # SSM이 자체 부여하는 파라미터 버전 번호와는 별개다.
   backend:secretParameterVersions:
     mate.auth.google.client-secret: 1
     spring.datasource.password: 1
@@ -42,17 +30,14 @@ config:
     mate.auth.oauth-security.encryption-key: 1
     mate.jwt.current-key.base64-key: 1
     mate.internal-api.ingestion-token: 1
-    mate.company-document.ocr.internal-token: 1
+    mate.company-document.ocr.internal-token: 2
     mate.business-verification.nts.service-key: 1
     mate.business-verification.nara.service-key: 1
     mate.api.nara-market.service-key: 1
-
-  # ── 6. 백엔드 암호화 설정 → Parameter Store SecureString ──
-  # secure 값은 Pulumi 암호문이다. 평문으로 바꾸거나 복호화 결과를 커밋하지 않는다.
-  backend:spring.datasource.password:
-    secure: AAABAEYLu+VUjonqo2C3bTTDQ149Qrsn2LlNT5PhVUmSML/H+d3Mtg==
   backend:mate.auth.google.client-secret:
     secure: AAABAAMy/coxQaQRvKpGEoSSBIT7B1ddarAjMh9lzF8AO6rSCJHlTFX8EZg2dKjTdSopVunTfz1uOFkG05n5+8dv7Q==
+  backend:spring.datasource.password:
+    secure: AAABAEYLu+VUjonqo2C3bTTDQ149Qrsn2LlNT5PhVUmSML/H+d3Mtg==
   backend:mate.notification-email.verification-key:
     secure: AAABAEAV3uEY5JHmW2kbeZ0lvyYiMIly99i63a4IbLKJN0L8MwRzHUru0j1OUE83ZXC0vbEjz3lsOA1BFaoVQ/ahtKdgMznxiA82eQ==
   backend:mate.auth.oauth-security.encryption-key:
@@ -62,7 +47,7 @@ config:
   backend:mate.internal-api.ingestion-token:
     secure: AAABALSVvBEsAKpy8mv1r/0922Xv30+unQ/Vuoe/Mdf3ZxZF2auaS8WMbNcVd4Y3u+dj71XY25/SVxf/QtrH/tTFIlMWFvbVMlpVYg==
   backend:mate.company-document.ocr.internal-token:
-    secure: AAABAF4n4U0MYOmoqguhD3yesK/Lfh1SclCwfo0yuUye4Ikmj/EBIYrfzlTGDf2LLVQOfVGVT9SOeOF92OkrxYk05EGzjAzGRz6z
+    secure: AAABANm3jBgfuqA/F1B0g6vPjiMlHOWwwgFVvH87CzIwL6ZxA++9tfUlTgQmMcuW9UhX3vaoHsSr/DVI5VYWHz3XxfE2hjfAbj9EmA==
   backend:mate.business-verification.nts.service-key:
     secure: AAABAJJPQkOEeTKnWFrwVAwVghVL9llMMnhnO1CT7M1D2auNJN0oP3d+cBTJJ5lcUQmKO1lxF6+Oc8JUvFkflwtY5K7v3xz9+mzO3P6IpshYXb9iZlFjoIGYtkyMad6HSnM0/IIaA0oqdkaKu/WxXQz1uZXA8Of6
   backend:mate.business-verification.nara.service-key:

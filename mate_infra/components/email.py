@@ -1,96 +1,154 @@
-"""SES 발신 신원과 정책을 관리하고 도메인 모드에만 DNS 인증을 적용한다."""
-
 import pulumi
 import pulumi_aws as aws
+import pulumi_aws_native as aws_native
 
 from mate_infra.config.email import EmailConfig
 from mate_infra.context import DeploymentContext
 
 
+def ses_backend_parameters(
+    *,
+    context: DeploymentContext,
+    config: EmailConfig,
+    configuration_set_name: pulumi.Input[str],
+) -> dict[str, pulumi.Input[str]]:
+    """운영 SES 출력으로 백엔드 설정을 구성하며 SMTP 비밀값은 생성하지 않는다."""
+    if context.stack != "prod":
+        raise ValueError("SES 백엔드 설정은 prod에서만 생성합니다.")
+    sender = f"noreply@{config.domain}"
+    return {
+        "mate.mail.ses.region": context.region,
+        "mate.mail.ses.configuration-set-name": configuration_set_name,
+        "mate.notification-email.from": sender,
+        "mate.company-membership.invitation-mail.from": sender,
+    }
+
+
 class Email(pulumi.ComponentResource):
-    def __init__(self, name: str, *, context: DeploymentContext, config: EmailConfig):
-        super().__init__("mate:components:Email", name, None)
-        options = pulumi.ResourceOptions(parent=self)
+    def __init__(
+        self,
+        name: str,
+        *,
+        context: DeploymentContext,
+        config: EmailConfig,
+        opts: pulumi.ResourceOptions | None = None,
+    ) -> None:
+        super().__init__(
+            "mate:components:Email",
+            name,
+            None,
+            opts,
+        )
+
         configuration = aws.sesv2.ConfigurationSet(
             f"{name}-configuration",
             configuration_set_name=context.resource_name("email"),
-            delivery_options={"tls_policy": "REQUIRE"},
-            suppression_options={"suppressed_reasons": ["BOUNCE", "COMPLAINT"]},
-            reputation_options={"reputation_metrics_enabled": True},
+            delivery_options={
+                "tls_policy": "REQUIRE",
+            },
+            suppression_options={
+                "suppressed_reasons": ["BOUNCE", "COMPLAINT"],
+            },
+            reputation_options={
+                "reputation_metrics_enabled": True,
+            },
             tags=context.resource_tags("email"),
-            opts=options,
+            opts=pulumi.ResourceOptions(parent=self),
         )
-        identity = aws.sesv2.EmailIdentity(
-            f"{name}-identity",
-            email_identity=config.identity_name,
-            configuration_set_name=configuration.configuration_set_name,
-            dkim_signing_attributes={"next_signing_key_length": "RSA_2048_BIT"}
-            if config.domain is not None
-            else None,
-            tags=context.resource_tags("email-identity"),
-            opts=options,
-        )
-        self.identity_arn = identity.arn
-        self.configuration_set_name = configuration.configuration_set_name
 
-        # 주소 인증은 받은 인증 메일을 클릭하는 방식이다. 소유하지 않은 DNS는 건드리지 않는다.
-        if config.domain is None:
-            self.dkim_tokens = pulumi.Output.from_input([])
-            self.dns_records = pulumi.Output.from_input([])
-            self.register_outputs(
-                {
-                    "identityArn": self.identity_arn,
-                    "configurationSetName": self.configuration_set_name,
-                    "dnsRecords": self.dns_records,
-                }
-            )
-            return
+        identity = aws_native.ses.EmailIdentity(
+            f"{name}-identity",
+            email_identity=config.domain,
+            configuration_set_attributes={
+                "configuration_set_name": (configuration.configuration_set_name),
+            },
+            dkim_signing_attributes={
+                "next_signing_key_length": "RSA_2048_BIT",
+            },
+            tags=[
+                {"key": key, "value": value}
+                for key, value in context.resource_tags("email-identity").items()
+            ],
+            opts=pulumi.ResourceOptions(parent=self),
+        )
 
         mail_from = aws.sesv2.EmailIdentityMailFromAttributes(
             f"{name}-mail-from",
             email_identity=identity.email_identity,
             mail_from_domain=f"mail.{config.domain}",
             behavior_on_mx_failure="REJECT_MESSAGE",
-            opts=options,
+            opts=pulumi.ResourceOptions(parent=self),
         )
-        self.dkim_tokens = identity.dkim_signing_attributes.apply(
-            lambda attributes: attributes.tokens
+
+        caller = aws.get_caller_identity_output(
+            opts=pulumi.InvokeOptions(parent=self),
         )
-        self.dns_records = self.dkim_tokens.apply(
-            lambda tokens: (
-                [
-                    {
-                        "name": f"{token}._domainkey.{config.domain}",
-                        "type": "CNAME",
-                        "content": f"{token}.dkim.amazonses.com",
-                    }
-                    for token in tokens
-                ]
-                + [
-                    {
-                        "name": f"mail.{config.domain}",
-                        "type": "MX",
-                        "priority": 10,
-                        "content": f"feedback-smtp.{context.region}.amazonses.com",
-                    },
-                    {
-                        "name": f"mail.{config.domain}",
-                        "type": "TXT",
-                        "content": '"v=spf1 include:amazonses.com ~all"',
-                    },
-                    {
-                        "name": f"_dmarc.{config.domain}",
-                        "type": "TXT",
-                        "content": '"v=DMARC1; p=none;"',
-                    },
-                ]
+        partition = aws.get_partition_output(
+            opts=pulumi.InvokeOptions(parent=self),
+        )
+
+        self.identity_arn = pulumi.Output.all(
+            partition=partition.partition,
+            account_id=caller.account_id,
+            domain=identity.email_identity,
+        ).apply(
+            lambda values: (
+                f"arn:{values['partition']}:ses:"
+                f"{context.region}:{values['account_id']}:"
+                f"identity/{values['domain']}"
             )
         )
+
+        self.configuration_set_name = configuration.configuration_set_name
+        self.configuration_set_arn = configuration.arn
+        dkim_pairs = (
+            (
+                identity.dkim_dns_token_name1,
+                identity.dkim_dns_token_value1,
+            ),
+            (
+                identity.dkim_dns_token_name2,
+                identity.dkim_dns_token_value2,
+            ),
+            (
+                identity.dkim_dns_token_name3,
+                identity.dkim_dns_token_value3,
+            ),
+        )
+
+        self.dkim_dns_records = pulumi.Output.all(
+            *[
+                pulumi.Output.all(
+                    name=record_name,
+                    content=record_value,
+                )
+                for record_name, record_value in dkim_pairs
+            ]
+        )
+        self.mail_from_domain = mail_from.mail_from_domain
+        self.mail_from_dns_records = self.mail_from_domain.apply(
+            lambda domain: [
+                {
+                    "name": domain,
+                    "type": "MX",
+                    "priority": 10,
+                    "content": (f"feedback-smtp.{context.region}.amazonses.com"),
+                },
+                {
+                    "name": domain,
+                    "type": "TXT",
+                    "content": "v=spf1 include:amazonses.com ~all",
+                },
+            ]
+        )
+
         self.register_outputs(
             {
                 "identityArn": self.identity_arn,
                 "configurationSetName": self.configuration_set_name,
-                "dnsRecords": self.dns_records,
-                "mailFromDomain": mail_from.mail_from_domain,
+                "dkimDnsRecords": self.dkim_dns_records,
+                "mailFromDomain": self.mail_from_domain,
+                "mailFromDnsRecords": self.mail_from_dns_records,
+                "configurationSetArn": self.configuration_set_arn,
             }
         )

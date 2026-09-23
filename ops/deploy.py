@@ -222,10 +222,6 @@ class Deployment:
             "BACKEND_CPUS": "2" if self.environment == "prod" else "1",
             # 실제 서버용 프로필만 선택한다. 자동화 테스트 전용 test 프로필은 사용하지 않는다.
             "BACKEND_SPRING_PROFILE": "prod" if self.environment == "prod" else "dev",
-            # 테스트는 시작 시 미적용 migration을 적용하고, 운영은 별도 적용한다.
-            "BACKEND_FLYWAY_ENABLED": "true" if self.environment == "test" else "false",
-            "BACKEND_MAX_POOL_SIZE": "10" if self.environment == "prod" else "5",
-            "BACKEND_MIN_IDLE": "2" if self.environment == "prod" else "1",
         }
         # 운영에는 테스트 SMTP 허용 주소를 전달하지 않는다.
         test_files = (

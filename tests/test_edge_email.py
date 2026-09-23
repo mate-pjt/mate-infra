@@ -3,7 +3,7 @@
 import pulumi
 import pytest
 
-from mate_infra.components.edge import Edge, create_email_dns, tunnel_ingress
+from mate_infra.components.edge import Edge, create_dkim_dns, create_mail_from_dns, tunnel_ingress
 from mate_infra.components.email import Email
 from mate_infra.config.edge import EdgeConfig
 from mate_infra.config.email import EmailConfig
@@ -22,71 +22,6 @@ def test_invalid_domain_is_rejected(domain):
         EmailConfig(domain)
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {},
-        {"domain": "example.com", "email_address": "team@example.com"},
-        {"email_address": ""},
-        {"email_address": "Team <team@example.com>"},
-        {"email_address": "team@example.com\n"},
-        {"email_address": "team@example.com,other@example.com"},
-        {"email_address": "team@@example.com"},
-        {"email_address": "team@https://example.com"},
-        {"email_address": "team..test@example.com"},
-        {"email_address": ".team@example.com"},
-        {"email_address": "team.@example.com"},
-        {"email_address": "team@-bad.com"},
-    ],
-)
-def test_email_identity_requires_exactly_one_valid_mode(kwargs):
-    with pytest.raises(ValueError):
-        EmailConfig(**kwargs)
-
-
-def test_email_config_loads_address_without_domain(monkeypatch):
-    class AddressSettings:
-        def get_bool(self, name):
-            assert name == "enabled"
-            return True
-
-        def get(self, name):
-            return {"address": "team@example.com"}.get(name)
-
-    monkeypatch.setattr(pulumi, "Config", lambda namespace: AddressSettings())
-    config = EmailConfig.from_pulumi()
-    assert config.domain is None
-    assert config.identity_name == "team@example.com"
-
-
-@pulumi.runtime.test
-def deploy_email_address():
-    mail = Email(
-        "test-address-email",
-        context=DeploymentContext.create(stack="shared", region="ap-northeast-2"),
-        config=EmailConfig(email_address="team@example.com"),
-    )
-
-    def check_outputs(values):
-        assert values[0].endswith("identity/team@example.com")
-        assert values[1] == []
-
-    return pulumi.Output.all(mail.identity_arn, mail.dns_records).apply(check_outputs)
-
-
-def test_email_address_has_no_domain_configuration(pulumi_mocks):
-    deploy_email_address()
-    resources = pulumi_mocks.resources
-    identities = [item for item in resources if item.typ == "aws:sesv2/emailIdentity:EmailIdentity"]
-    assert len(identities) == 1
-    assert identities[0].inputs["emailIdentity"] == "team@example.com"
-    assert "dkimSigningAttributes" not in identities[0].inputs
-    assert {item.typ for item in resources if item.custom} == {
-        "aws:sesv2/emailIdentity:EmailIdentity",
-        "aws:sesv2/configurationSet:ConfigurationSet",
-    }
-
-
 def test_test_api_not_published_without_opt_in():
     ingress = tunnel_ingress(edge_config())
     assert ingress == [{"service": "http_status:404"}]
@@ -102,17 +37,32 @@ def test_test_api_not_published_without_opt_in():
 
 @pulumi.runtime.test
 def deploy_edge_and_email():
-    context = DeploymentContext.create(stack="shared", region="ap-northeast-2")
-    mail = Email("test-email", context=context, config=EmailConfig("example.com"))
+    context = DeploymentContext(stack="shared", region="ap-northeast-2")
+    mail = Email(
+        "test-email",
+        context=DeploymentContext(stack="prod", region="ap-northeast-2"),
+        config=EmailConfig("example.com"),
+    )
     edge = Edge("test-edge", context=context, config=edge_config(publish_test_api=True))
-    create_email_dns(
-        edge_config=edge_config(), email_domain="example.com", records=mail.dns_records
+    create_mail_from_dns(
+        name="test-mail-from",
+        edge_config=edge_config(),
+        email_domain="example.com",
+        records=mail.mail_from_dns_records,
+    )
+    create_dkim_dns(
+        name="test-dkim",
+        edge_config=edge_config(),
+        email_domain="example.com",
+        records=mail.dkim_dns_records,
     )
 
     async def check_token_secret():
         assert await pulumi.Output.is_secret(edge.tunnel_token) is True
 
-    return pulumi.Output.all(mail.dns_records, check_token_secret())
+    return pulumi.Output.all(
+        mail.dkim_dns_records, mail.mail_from_dns_records, check_token_secret()
+    )
 
 
 def test_cloudflare_and_ses_resources(pulumi_mocks):
@@ -140,7 +90,7 @@ def test_cloudflare_and_ses_resources(pulumi_mocks):
     assert len(edge_dns) == 1
     assert edge_dns[0].inputs["name"] == "api-test.example.com"
     assert edge_dns[0].inputs["proxied"] is True
-    dns = [item for item in resources if item.name.startswith("mate-shared-email-dns-")]
-    assert len(dns) == 6
+    dns = [item for item in resources if item.name.startswith(("test-mail-from-", "test-dkim-"))]
+    assert len(dns) == 5
     assert all(item.inputs["proxied"] is False for item in dns)
     assert {item.inputs["type"] for item in dns} == {"TXT", "MX", "CNAME"}

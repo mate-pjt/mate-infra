@@ -27,7 +27,19 @@ class RecordingMocks(pulumi.runtime.Mocks):
         """Provider 함수 호출에 테스트용 조회 결과를 반환"""
         if "getZeroTrustTunnelCloudflaredToken" in args.token:
             return {"token": "mock-token-never-a-real-secret"}, []
-        return {}, []
+        if args.token == "aws:index/getCallerIdentity:getCallerIdentity":
+            return {
+                "accountId": "123456789012",
+                "arn": "arn:aws:iam::123456789012:root",
+                "userId": "mock",
+            }, []
+        if args.token == "aws:index/getPartition:getPartition":
+            return {
+                "partition": "aws",
+                "dnsSuffix": "amazonaws.com",
+                "reverseDnsPrefix": "com.amazonaws",
+            }, []
+        raise AssertionError(f"Unmocked provider call: {args.token}")
 
     def new_resource(
         self,
@@ -37,6 +49,20 @@ class RecordingMocks(pulumi.runtime.Mocks):
         self.resources.append(args)
 
         state = dict(args.inputs)
+        if args.typ == "aws-native:ses:EmailIdentity":
+            for index in range(1, 4):
+                state[f"dkimDnsTokenName{index}"] = f"dkim-{index}._domainkey.example.com"
+                state[f"dkimDnsTokenValue{index}"] = f"dkim-{index}.dkim.amazonses.com"
+        elif args.typ == "aws:sesv2/configurationSet:ConfigurationSet":
+            state["arn"] = f"arn:aws:ses:ap-northeast-2:123456789012:configuration-set/{args.name}"
+        elif args.typ == "pulumi:pulumi:StackReference":
+            state["outputs"] = {
+                "vpcId": "mock-vpc",
+                "databaseSubnetIds": ["mock-subnet-a", "mock-subnet-c"],
+                "vpnSecurityGroupId": "mock-vpn-sg",
+                "trustAnchorArn": "arn:aws:rolesanywhere:ap-northeast-2:123456789012:trust-anchor/test-anchor",
+            }
+            state["secretOutputNames"] = []
         if args.typ == "aws:iam/role:Role":
             state["arn"] = f"arn:aws:iam::123456789012:role/{args.name}"
         elif args.typ == "aws:rolesanywhere/trustAnchor:TrustAnchor":
@@ -104,5 +130,28 @@ pulumi.runtime.set_mocks(
 @pytest.fixture
 def pulumi_mocks() -> RecordingMocks:
     """각 테스트가 빈 리소스 기록으로 시작하도록 초기화"""
+    _ensure_event_loop()
     _mocks.resources.clear()
     return _mocks
+
+
+@pytest.fixture(autouse=True)
+def block_external_network(monkeypatch):
+    """Mock 누락이 실제 서비스 접속으로 이어지지 않게 TCP/UDP 접속을 차단한다."""
+    import socket
+
+    original_connect = socket.socket.connect
+    original_connect_ex = socket.socket.connect_ex
+
+    def connect(sock, address):
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            raise AssertionError("Unit tests cannot connect to external services")
+        return original_connect(sock, address)
+
+    def connect_ex(sock, address):
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            raise AssertionError("Unit tests cannot connect to external services")
+        return original_connect_ex(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)

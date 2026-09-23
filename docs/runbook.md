@@ -25,11 +25,13 @@ VM 설치·배포 명령은 Cloudflare 리소스나 DNS를 생성하지 않는�
 
 빈 `mate_test` DB에 `ops/database/test-roles.sql`을 관리자로 실행한다.
 `mate_test_app` 하나로 API와 Flyway를 실행하며 암호는 `psql`의 `\password`로 지정한다.
-기존 테이블 소유권은 자동 이전하지 않는다. 운영은 `prod-roles.sql`의 app/migrator 분리를
-유지하고 migration을 별도 수행한다. 운영 초기화 자동화는 포함하지 않는다.
+기존 테이블 소유권은 자동 이전하지 않는다. 운영도 `prod-roles.sql`의 전용 앱
+계정이 시작 시 Flyway를 실행한다. 새 운영 DB는 `ops/database/bootstrap-prod.py`로
+SSM 비밀번호 연결과 TLS/DDL 검증을 수행한다. 빈 DB만 허용하며 기존 스키마를
+자동 이전하지 않는다. 실행 조건은 [운영 준비 기록](production-readiness-2026-09-23.md)을 따른다.
 
-Mailpit은 VM loopback의 SMTP 1025와 UI 8025에만 노출하며 최대 500개 메일을 보관한다.
-test Parameter Store의 `spring.mail.host=127.0.0.1`, `spring.mail.port=1025`와 배포의
+Mailpit은 VM loopback 및 WireGuard 주소의 SMTP 1025와 UI 8025에만 노출하며 최대 500개 메일을 보관한다.
+test Parameter Store의 `spring.mail.host=10.60.0.2`, `spring.mail.port=1025`와 배포의
 허용 주소가 일치해야 한다. SMTP 인증·TLS·중계·자동 전달은 설정하지 않는다.
 기본 bridge 네트워크이므로 컨테이너 외부 통신 자체를 차단하는 구성은 아니다.
 
