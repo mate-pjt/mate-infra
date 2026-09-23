@@ -15,8 +15,16 @@ class DatabaseConfig:
     deletion_protection: bool
 
     def __post_init__(self) -> None:
-        if not self.database_name.strip():
-            raise ValueError("DB 이름은 비어 있을 수 없습니다.")
+        if (
+            not 1 <= len(self.database_name) <= 63
+            or not self.database_name.isascii()
+            or not (self.database_name[0].isalpha() or self.database_name[0] == "_")
+            or not all(character.isalnum() or character == "_" for character in self.database_name)
+        ):
+            raise ValueError(
+                "Database name must be 1-63 ASCII letters, digits, or "
+                "underscores and start with a letter or underscore."
+            )
 
         version_parts = self.engine_version.split(".")
 

@@ -475,3 +475,43 @@ def test_peer_cannot_use_reserved_or_server_address(address):
 
 def test_server_host_prefix_is_supported():
     assert _create_vpn_config(server_address="10.60.0.1/32").server_address == "10.60.0.1/32"
+
+
+@pytest.mark.parametrize("name", ["a" * 64, "has.dot", "name\n"])
+def test_database_name_rejects_length_and_invalid_characters(name):
+    with pytest.raises(ValueError):
+        _create_database_config(database_name=name)
+
+
+@pytest.mark.parametrize("name", ["a", "_mate", "a" * 63])
+def test_database_name_accepts_original_identifier_contract(name):
+    assert _create_database_config(database_name=name).database_name == name
+
+
+@pytest.mark.parametrize("kind", ["invalid-base64", "short", "long"])
+def test_server_key_rejects_invalid_input_without_echo(kind):
+    import base64
+
+    value = {
+        "invalid-base64": "synthetic%%%",
+        "short": base64.b64encode(b"x" * 31).decode(),
+        "long": base64.b64encode(b"x" * 33).decode(),
+    }[kind]
+    with pytest.raises(ValueError) as error:
+        _create_vpn_config(server_private_key=value)
+    assert value not in str(error.value)
+
+
+@pulumi.runtime.test
+def check_secret_key_is_preserved():
+    config = _create_vpn_config(server_private_key=pulumi.Output.secret(SERVER_PRIVATE_KEY))
+
+    async def verify():
+        assert await pulumi.Output.is_secret(config.server_private_key)
+        assert await config.server_private_key.future() == SERVER_PRIVATE_KEY
+
+    return verify()
+
+
+def test_valid_server_key_keeps_secret_output(pulumi_mocks):
+    check_secret_key_is_preserved()

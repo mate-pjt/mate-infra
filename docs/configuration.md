@@ -48,14 +48,17 @@ VPN 대역은 VPC와 겹치면 안 된다. 피어는 `name`, `/32` 형식의 `ad
 AMI와 인스턴스 아키텍처의 실제 호환성은 별도 확인 대상이다.
 
 `identity:caCertificatePath`는 실행 디렉터리 기준 공개 CA 인증서 경로다.
-현재 로더는 ASCII 파일을 읽으며 인증서 유효성·CA 용도·개인키 혼입 검증은 수행하지 않는다.
+로더는 ASCII 공개 인증서 한 장만 읽으며 개인키 혼입·다중 인증서를 거부한다.
+X.509 v3 CA와 인증서 서명 용도, 자체 서명, RSA 2048비트 이상 또는 EC 256비트 이상,
+SHA-256/384/512 서명, 현재 유효하며 잔여 기간이 30일을 초과하는지 검증한다.
 공개 인증서는 Pulumi 암호문의 복호화 키가 아니다. CA 개인키와 VM 인증서 발급·설치는
 별도 운영 절차다.
 
 VPN 서버 키는 SSM SecureString의 write-only 입력으로 전달되고 EC2 역할은 해당 경로만
 읽는다. 현재 변경 번호는 코드에 1로 고정되어 있으므로 키 교체에는 별도 변경이 필요하다.
-현재 config는 서버 개인키의 Base64·길이를 검사하지 않고 SSM 리소스의
-`allowed_pattern`에 형식 조건을 지정한다.
+config는 서버 개인키의 Base64 형식과 디코딩 결과 32바이트를 검증한다.
+Pulumi secret Output은 값이 결정될 때 검증하고 비밀 표시를 유지한다.
+SSM 리소스의 `allowed_pattern`도 형식 조건을 지정한다.
 
 `edge:publishTestApi`, `edge:publishProdApi`는 선택 설정이며 기본 false다.
 둘 다 false면 API DNS를 생성하지 않고 Tunnel은 404를 반환한다. 공개한 prod API는
@@ -67,8 +70,8 @@ VM loopback 18080, test API는 18081로 전달한다. Tunnel token 출력은 Pul
 `database` 필수 키는 `databaseName`, `engineVersion`, `instanceClass`,
 `allocatedStorage`, `maxAllocatedStorage`, `backupRetentionDays`, `multiAz`,
 `deletionProtection`이다. PostgreSQL 16.x, 최소 20GiB, 초기 용량 이상의 확장 상한,
-1–35일 백업 보존을 요구한다. 현재 DB 이름 검사는 공백 문자열 여부만 확인하므로
-이름의 문자 규칙 전체를 검증하지 않는다.
+1–35일 백업 보존을 요구한다. DB 이름은 기존 계약대로 1–63자의 ASCII 영문·숫자·밑줄이며
+첫 글자는 영문 또는 밑줄이어야 한다.
 
 `network:sharedStack`에서 `vpcId`, `databaseSubnetIds`, `vpnSecurityGroupId`를 참조한다.
 RDS는 비공개·암호화·TLS 강제·관리형 관리자 비밀번호를 사용한다. VPN 보안 그룹에서
@@ -93,9 +96,9 @@ prod 역할은 해당 SES identity·configuration set과 `noreply@<domain>` 발�
 문서 객체 업로드·읽기·삭제·버전 관리 및 해당 접두사의 목록 조회를 허용한다.
 
 문서 버킷은 공개 접근 차단, 소유권 강제, AES256 암호화, 버전 관리, TLS 강제 정책을
-사용한다. CORS는 PUT·GET·HEAD를 허용한다. 진입점은 origin을 비어 있지 않은 문자열
-목록으로만 검사하며 현재 wildcard나 경로가 포함된 origin을 거부하지 않는다.
-컴포넌트 자체에도 origin 검증이 없다. 이는 백엔드 API CORS와 별개다.
+사용한다. CORS는 PUT·GET·HEAD를 허용한다. 진입점은 origin을 비어 있지 않은 문자열 목록으로 검사한다.
+컴포넌트는 자원을 등록하기 전에 exact HTTP(S) origin을 검증하며 wildcard, 경로,
+사용자 정보, query, fragment, 공백 및 잘못된 포트를 거부한다. 이는 백엔드 API CORS와 별개다.
 
 ## 환경별 SSM과 비밀값
 
@@ -126,8 +129,8 @@ SSM 비밀번호 변경만으로 DB 사용자 비밀번호가 바뀌지는 않�
 
 테스트는 합성 설정과 Pulumi mock으로 리소스 입력, 권한, TLS 연결 문자열, stack 소유 관계와
 입력 거부 계약을 검증한다. 실제 stack 파일 복호화, AWS·Cloudflare·운영 DB 접속이나
-현재 운영 상태를 검증하지 않는다. 복원된 거부 테스트에서 드러난 제품 검증 누락은
-통과 조건을 완화하지 않고 실패로 보고한다.
+현재 운영 상태를 검증하지 않는다. 복원된 거부 테스트는 DB 이름·VPN 키·CA·문서 origin의 안전 계약을 유지한다.
+격리 Docker 검사는 prod 앱의 Flyway DDL 허용과 비관리자·역할 생성 금지 경계를 검증한다.
 
 VPN user-data의 AWS CLI 2.36.40 설치기는 저장소의 서명 공개키와 fingerprint 및
 서명을 검증한 후 압축 해제한다. 테스트는 명령 대역과 Bash 문법 검사만 실행하며

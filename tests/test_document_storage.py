@@ -60,10 +60,30 @@ def deploy_invalid_origins(origins):
     return storage.bucket_name
 
 
-@pytest.mark.parametrize("origins", [[], ["*"], ["http://localhost:3000/path"], [123]])
+@pytest.mark.parametrize(
+    "origins",
+    [
+        [],
+        ["*"],
+        ["http://localhost:3000/path"],
+        [123],
+        ["https://user:password@example.com"],
+        ["https://example.com?q=1"],
+        ["https://example.com#fragment"],
+        ["ftp://example.com"],
+        ["https://*.example.com"],
+        [" https://example.com"],
+        ["https://example.com:invalid"],
+        ["https://example.com:65536"],
+        ["https://example.com?"],
+        ["https://example.com#"],
+        ["https://example.com/"],
+    ],
+)
 def test_invalid_origins_rejected(pulumi_mocks, origins):
     with pytest.raises(ValueError):
         deploy_invalid_origins(origins)
+    assert pulumi_mocks.resources == []
 
 
 def test_document_permission_is_scoped_and_archive_is_not_required():

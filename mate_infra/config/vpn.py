@@ -7,6 +7,19 @@ from ipaddress import IPv4Interface, IPv4Network
 import pulumi
 
 
+def _validate_wireguard_key(value: str, label: str) -> str:
+    """WireGuard 키가 32바이트 Base64 값인지 검증하고 그대로 반환"""
+    try:
+        decoded_key = base64.b64decode(value, validate=True)
+    except binascii.Error, ValueError, TypeError:
+        raise ValueError(f"{label} must be valid base64.") from None
+
+    if len(decoded_key) != 32:
+        raise ValueError(f"{label} must decode to exactly 32 bytes.")
+
+    return value
+
+
 @dataclass(frozen=True)
 class VpnPeerConfig:
     name: str
@@ -59,7 +72,7 @@ class VpnConfig:
     server_address: str
     listen_port: int
     peers: tuple[VpnPeerConfig, ...]
-    server_private_key: pulumi.Output[str]
+    server_private_key: pulumi.Input[str]
 
     def __post_init__(self) -> None:
         if not self.instance_type.strip():
@@ -70,6 +83,24 @@ class VpnConfig:
 
         if not 1 <= self.listen_port <= 65535:
             raise ValueError("VPN 포트는 1부터 65535 사이여야 합니다.")
+
+        if isinstance(self.server_private_key, str):
+            _validate_wireguard_key(
+                self.server_private_key,
+                "VPN server private key",
+            )
+        else:
+            validated_private_key = pulumi.Output.from_input(self.server_private_key).apply(
+                lambda value: _validate_wireguard_key(
+                    value,
+                    "VPN server private key",
+                )
+            )
+            object.__setattr__(
+                self,
+                "server_private_key",
+                validated_private_key,
+            )
 
         network = IPv4Network(self.wireguard_cidr)
         server = IPv4Interface(self.server_address)

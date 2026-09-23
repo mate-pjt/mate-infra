@@ -1,4 +1,5 @@
 import json
+from urllib.parse import urlsplit
 
 import pulumi
 import pulumi_aws as aws
@@ -15,6 +16,30 @@ class DocumentStorage(pulumi.ComponentResource):
         origins: list[str],
         opts: pulumi.ResourceOptions | None = None,
     ) -> None:
+        if not isinstance(origins, list) or not origins:
+            raise ValueError("Document storage requires explicit browser origins.")
+        for origin in origins:
+            if not isinstance(origin, str):
+                raise ValueError("Document storage origins must be strings.")
+            try:
+                parsed = urlsplit(origin)
+                valid = (
+                    parsed.scheme in {"http", "https"}
+                    and bool(parsed.hostname)
+                    and parsed.username is None
+                    and parsed.password is None
+                    and not parsed.path
+                    and not parsed.query
+                    and not parsed.fragment
+                    and not any(character.isspace() for character in origin)
+                    and not any(character in origin for character in "*?\\#")
+                    and not parsed.netloc.endswith(":")
+                    and (parsed.port is None or 1 <= parsed.port <= 65535)
+                )
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ValueError("Use an exact HTTP(S) origin without path or wildcard.")
         super().__init__(
             "mate:components:DocumentStorage",
             name,

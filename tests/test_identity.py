@@ -124,3 +124,91 @@ def test_resource_profile_has_one_role_and_short_session(pulumi_mocks, ca):
     assert profile.inputs["enabled"] is True
     assert profile.inputs["acceptRoleSessionName"] is False
     assert "PRIVATE KEY" not in json.dumps([item.inputs for item in resources])
+
+
+def make_ca(*, kind="valid"):
+    """합성 키로 CA 경계 조건을 구성하며 개인키는 직렬화하지 않는다."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = (
+        ec.generate_private_key(ec.SECP256R1())
+        if kind == "ec"
+        else rsa.generate_private_key(
+            public_exponent=65537, key_size=1024 if kind == "weak" else 2048
+        )
+    )
+    signer = (
+        rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        if kind in {"forged", "subordinate"}
+        else key
+    )
+    now = datetime.now(timezone.utc)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Synthetic CA")])
+    issuer = (
+        x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Different CA")])
+        if kind == "subordinate"
+        else name
+    )
+    before = now + timedelta(days=1) if kind == "future" else now - timedelta(days=2)
+    after = now + timedelta(days={"expired": -1, "near-expiry": 29}.get(kind, 365))
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(before)
+        .not_valid_after(after)
+    )
+    if kind != "missing-constraints":
+        builder = builder.add_extension(
+            x509.BasicConstraints(ca=kind != "leaf", path_length=None), critical=True
+        )
+    if kind != "missing-usage":
+        builder = builder.add_extension(
+            x509.KeyUsage(
+                False, False, False, False, False, kind != "no-signing", True, False, False
+            ),
+            critical=True,
+        )
+    certificate = builder.sign(signer, hashes.SHA224() if kind == "weak-hash" else hashes.SHA256())
+    return certificate.public_bytes(serialization.Encoding.PEM).decode()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "weak",
+        "future",
+        "expired",
+        "near-expiry",
+        "leaf",
+        "missing-constraints",
+        "missing-usage",
+        "no-signing",
+        "forged",
+        "subordinate",
+        "weak-hash",
+    ],
+)
+def test_ca_rejects_invalid_trust_properties(kind):
+    with pytest.raises(ValueError):
+        IdentityConfig(make_ca(kind=kind))
+
+
+@pytest.mark.parametrize("kind", ["valid", "ec"])
+def test_ca_accepts_strong_self_signed_rsa_and_ec(kind):
+    certificate = make_ca(kind=kind)
+    assert IdentityConfig(certificate).ca_certificate == certificate
+
+
+def test_ca_loader_validates_public_file(monkeypatch, tmp_path):
+    import pulumi.config
+
+    path = tmp_path / "ca.pem"
+    path.write_text(make_ca())
+    monkeypatch.setattr(pulumi.config, "get_config", {"identity:caCertificatePath": str(path)}.get)
+    assert IdentityConfig.from_pulumi().ca_certificate == path.read_text()
+    path.write_text("not a certificate")
+    with pytest.raises(ValueError):
+        IdentityConfig.from_pulumi()
