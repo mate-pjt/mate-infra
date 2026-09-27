@@ -1,17 +1,22 @@
-# Backend 테스트 배포 운영
+# Backend 테스트·운영 배포
 
 ## 책임과 실행 순서
 
 Backend 저장소의 dev push는 GitHub-hosted 검증 → GHCR 이미지 게시 → VM의
 `sudo -n /usr/local/sbin/mate-deploy test <image@sha256:digest>` 순서로 실행한다.
-PR과 main push는 검증만 하며 운영 자동 배포는 없다.
+운영 CI/CD는 main push의 검증·이미지 게시 뒤 별도 prod runner에서
+`sudo -n /usr/local/sbin/mate-deploy-prod <image@sha256:digest>`를 실행한다.
+운영 배포는 저장소 범위 Actions variable `MATE_PROD_DEPLOY_ENABLED=true`일 때만
+활성화한다. 준비 도구는 이 변수를 생성하거나 켜지 않는다. PR은 검증만 수행한다.
 
-VM 설치 파일은 root가 소유한다. 배포 runner는 테스트 배포 명령만 사용하고 Docker
-socket 권한이나 임의 root 실행 권한을 받지 않는다. runner label 자체는 접근 통제가
+VM 설치 파일은 root가 소유한다. test/prod runner는 별도 Unix 계정으로 각자의 환경
+배포 명령만 사용하며 Docker socket 권한이나 임의 root 실행 권한을 받지 않는다.
+test label은 `mate-deploy`, prod label은 `mate-deploy-prod`다. runner label 자체는 접근 통제가
 아니므로 저장소와 workflow 쓰기 권한을 신뢰된 팀원으로 제한해야 한다.
 
 앱 설정은 Backend가 Parameter Store에서 직접 읽는다. Python 설정 변환기는 사용하지 않는다.
 테스트 서버는 Spring dev 프로필이며 자동화 테스트의 test 프로필과 구분한다.
+운영 서버는 Spring prod 프로필과 `/etc/mate/prod/identity`를 사용한다.
 
 ## 첫 실행 전 준비
 
@@ -36,12 +41,105 @@ socket 권한이나 임의 root 실행 권한을 받지 않는다. runner label 
 두 파일만 수정했다면 해당 파일만 `sudo install -o root -g root -m 644`로 교체한다.
 설정 설치 자체는 앱을 재시작하지 않는다.
 
+## prod runner의 반복 가능한 로컬 준비
+
+prod는 root 소유의 전용 명령 `/usr/local/sbin/mate-deploy-prod`를 사용한다.
+sudoers에는 이 명령 경로만 허용하고 인자 검증은 명령 내부에서 수행한다. C sudo와
+sudo-rs 0.2.13에서 경로 뒤에 인자를 지정하지 않으면 그 명령의 모든 인자가 허용되므로,
+sudo 정책 검사만으로 digest 형식을 검증했다고 판단하지 않는다.
+[sudo-rs 0.2.13 계약](https://github.com/trifectatechfoundation/sudo-rs/blob/v0.2.13/docs/man/sudoers.5.md#L121-L132)과
+[C sudo 계약](https://github.com/sudo-project/sudo/blob/main/docs/sudoers.mdoc.in#L1054-L1079)을 따른다.
+준비 도구는 C sudo와 확인한 `sudo-rs 0.2.13`/Ubuntu `0.2.13-0ubuntu1.2`를 허용하고,
+확인되지 않은 구현은 변경 전에 중단한다.
+
+`ops/prepare_prod_runner.py`는 검토한 ops 디렉터리를 별도로 전달한 뒤 Linux root로 실행한다.
+설치된 wrapper·배포 엔진·Compose·로그 설정의 소유권과 경로를 확인하고, 배포 파일이
+옆에 있는 검토된 원본과 byte 단위로 일치하는지 검사한다. runner 준비를 위해 배포 코드를
+자동 교체하지 않는다. `deploy.py`, `deploy_prod.py`, `compose/backend.yaml`,
+`compose/backend-test.yaml`, `runtime/logback-spring.xml`을 준비 도구와 함께 전달해야 한다.
+새 prod 전용 명령은 검토한 `deploy_prod.py`를 그대로 root:root 0755로 설치한다.
+
+```bash
+# 경로는 전달한 검토본의 실제 경로로 바꾼다. 기본 실행은 읽기 전용 점검이다.
+sudo python3 -I /path/to/reviewed/ops/prepare_prod_runner.py
+# 점검 후 계정·디렉터리·서비스 정의·prod 명령·sudoers만 준비한다.
+sudo python3 -I /path/to/reviewed/ops/prepare_prod_runner.py --apply
+```
+
+고정 계정과 private group은 `mate-runner-prod`다. 로그인 암호를 잠그고 nologin shell을
+사용한다. 홈 `/var/lib/mate-actions-prod`와 하위 `runner`는 해당 계정 소유의 0700이며,
+UID/GID 0·10001, 다른 계정과의 UID/GID 공유, supplementary group을 허용하지 않는다.
+기존 test 계정·서비스·label을 수정하거나 재시작하지 않는다. 기존 계정, 디렉터리,
+파일 권한이나 내용이 정책과 다르면 자동 복구·덮어쓰기 없이 중단한다.
+
+`/etc/systemd/system/mate-actions-runner-prod.service`는 root 소유의 0644이며 runner의
+`runsvc.sh`를 `mate-runner-prod`로 실행한다. 기존 등록·credential 파일은 읽거나 수정하지
+않는다. 같은 설정의 재실행은 기존 서비스를 재시작하지 않으며, 실행 중 서비스에서
+준비 변경이 필요하거나 service override가 발견되면 중단한다. 이 도구는 서비스를
+시작·enable·daemon-reload하지 않으므로 최초 준비 뒤에는 아직 실행할 runner가 없다.
+
+`/etc/sudoers.d/mate-deploy-prod`는 root 소유의 0440이다. 정책은 다음 한 명령만 허용한다.
+
+```sudoers
+mate-runner-prod ALL=(root:root) NOPASSWD:NOSETENV: /usr/local/sbin/mate-deploy-prod
+```
+
+전용 명령은 root 실행과 정확히 한 개의 인자를 요구하며,
+`ghcr.io/mate-pjt/mate-backend@sha256:` 뒤 소문자 16진수 64자리만 허용한다.
+추가 인자·test 환경 선택·tag·`--finish-drain`은 배포 엔진 실행 전에 거절한다.
+절대 경로 Python의 `-I`로 시작하고, cwd `/`, 고정 PATH·HOME `/root`·LC_ALL `C`에서
+`/usr/bin/python3 -I /opt/mate/ops/deploy.py prod <digest>`를 `execve`한다.
+runner의 Python·Docker·AWS 환경을 전달하거나 shell로 명령을 조합하지 않는다.
+`NOSETENV`만으로 모든 환경이 지워지는 것은 아니므로 이 고정 실행 환경도 유지한다.
+[sudo 태그 계약](https://github.com/sudo-project/sudo/blob/main/docs/sudoers.mdoc.in#L1958-L2037).
+
+기존 sudoers와 새 정책을 `visudo`로 먼저 검사한 뒤 계정과 파일을 생성한다.
+전용 명령을 먼저 설치하고 sudo 권한 파일은 마지막에 게시한다.
+VM sudo/visudo 구현이 이 문법이나 stdin 검증을 지원하지 않으면 아무것도 생성하지 않고
+중단한다. 기존 전역 sudo 정책에서 생기는 권한은 별도로 확인해야 한다.
+
+준비 도구는 runner를 다운로드하거나 GitHub에 등록하지 않는다. 관리자가 검증한 runner
+배포본을 해당 계정으로 설치하고 `mate-pjt/mate-backend`의 `mate-deploy-prod` label로
+등록한 뒤 이 고정 서비스만 reload/enable/start한다. root가 runner 소유 `svc.sh`를 실행하지
+않는다. 등록 토큰을 명령 기록이나 출력에 남기지 않고, root GHCR 인증과 RolesAnywhere
+신원을 runner 디렉터리로 복사하지 않는다. `docker`나 runtime identity 그룹을 추가하지 않는다.
+
+공식 runner archive는 GitHub가 게시한 SHA256으로 검증하고 전용 prod 계정으로만
+압축 해제·등록한다. `config.sh` 등록 토큰은 `ACTIONS_RUNNER_INPUT_TOKEN` 환경변수로
+해당 자식 프로세스에만 전달하며 `--token` 인자나 터미널 출력에 넣지 않는다.
+등록 실패·timeout·기존 `.runner` 발견 시 자동 `--replace`나 credential 삭제를 하지 않는다.
+별도 프로세스 그룹으로 시작한 등록 명령이 timeout되면 그 그룹만 종료하고 상태를 확인한다.
+
+고정 systemd unit을 사용하므로 prod 계정으로 `bin/runsvc.sh`를 runner 루트에 복사하고,
+`.service`에는 `mate-actions-runner-prod.service`를 기록한다. 서비스 관리에는 이 고정
+unit의 `systemctl`을 사용하며 runner가 생성한 `svc.sh install/uninstall`을 root로 실행하지 않는다.
+서버 실행 라이브러리 확인은 `Runner.Listener --version`, 번들 Node 실행, native library의
+`ldd` 및 ICU 존재 점검으로 먼저 수행한다. 의존성 설치 스크립트나 OS upgrade는 자동 실행하지 않는다.
+root 실행 helper는 실행 **전** 고정 hash를 확인한 root 전용 복사본이어야 한다.
+
+서비스 시작 전 양쪽 runner의 실제 `sudo -l` 권한, prod runner의 identity 읽기·Docker
+socket 접근 거절을 확인한다. 실제 운영 앱 배포 전에는 root의 private image pull과 운영
+SSM·DB/Flyway 준비를 확인하고, 배포 완료 판단에는 앱 readiness 검증까지 필요하다.
+권한 점검에서는 배포 명령을 실행하지 않고 `sudo -n -l -U mate-runner-prod`의 명령 조회를
+사용한다. 잘못된 인자도 이 조회에서는 허용될 수 있으며 전용 명령이 거절한다.
+로컬 `tests/test_deploy_prod.py`는 잘못된 인자에서 엔진 호출이 없는지 검증한다.
+준비 성공과 runner online, GitHub 검증·게시, 실제 운영 배포 성공은 각각 기록한다.
+승인된 첫 main 배포와 이 선행 조건을 확인한 뒤에만 운영 활성화 변수를 켠다.
+
+기존 `deploy.py`와 검토본이 다르면 차이를 먼저 검토한다. 승인된 정합화 작업은 기존
+공용 `state/deploy.lock`을 유지한 채 잠금을 잡고, 검증한 root 전용 복사본과 백업을 만든 뒤
+root 소유 임시 파일을 원자적으로 교체한다. 배포가 실행 중이면 중단하며 잠금 파일을
+삭제하거나 재생성하지 않는다. 준비 도구 자체는 공통 엔진이나 test 명령을 교체하지 않는다.
+관리자 sudo가 대화형 인증을 요구하면 사용자 터미널에서 실행하며 Docker group을 통한
+host root 우회를 사용하지 않는다. `PREPARED`는 계정·파일·권한 준비만 완료됐다는 뜻이다.
+실제 sudo 허용·입력 거절 확인, runner 등록·서비스 시작·운영 배포 성공은 각각 별도 확인한다.
+
 ## 배포와 완료 판단
 
-1. 현재 HAProxy map에서 test의 활성 슬롯을 읽는다.
+1. 현재 HAProxy map에서 선택한 환경의 활성 슬롯을 읽는다.
 2. 반대 슬롯이 실행 중이면 덮어쓰지 않고 중단한다.
 3. 지정한 이미지 digest로 새 슬롯을 시작한다.
-4. Backend readiness와 HAProxy backend health가 통과하면 test 경로만 전환한다.
+4. Backend readiness와 HAProxy backend health가 통과하면 선택한 환경 경로만 전환한다.
 5. 기존 슬롯의 연결이 끝나길 기다린 뒤 SIGTERM을 보내고 종료를 확인한다.
 
 성공은 `DEPLOYED`와 종료 코드 0이다. `DRAIN_PENDING`은 이미 새 버전으로 전환됐지만

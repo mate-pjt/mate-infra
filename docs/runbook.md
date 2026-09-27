@@ -42,3 +42,24 @@ Java를 직접 실행하고 VM에 설치한 console Logback 설정을 읽기 전
 VM의 Python 설치·배포 도구는 계속 사용한다.
 
 이후 배포·drain·복구 절차와 검증 한계는 [Backend 배포](backend-deployment.md)를 따른다.
+
+## VPN을 통한 VM 관리 접속
+
+VPN 피어 간 신규 연결은 Mac `10.60.0.3/32`에서 VM `10.60.0.2/32`의 TCP
+`22,15432,1025,8025,8100`(SSH·테스트 DB·메일·공유 OCR)으로만 허용한다.
+반대 방향은 해당 연결의 응답만 허용한다.
+SSH 22번은 터널 내부의 VM 관리 경로이며, EC2의 공개 보안 그룹에 TCP 22번을 열지 않는다.
+VM의 SSH 키 인증과 관리자 권한은 별도로 확인하며 runner 자동 배포 자체는 SSH를 사용하지 않는다.
+
+규칙 원본은 `mate_infra/scripts/wireguard_bootstrap.sh`의 `PostUp`/`PostDown`이다.
+새 EC2의 user data가 `/etc/wireguard/wg0.conf`를 생성하고 WireGuard 서비스를 자동 시작하도록
+설정한다. 기존 EC2를 재부팅하거나 중지 후 시작하면 저장된 설정으로 규칙을 다시 적용하고,
+인스턴스를 재생성하면 코드에 기록된 user data가 설정을 다시 만든다.
+코드만 수정하고 아직 적용하지 않은 기존 EC2는 재부팅해도 새 SSH 규칙을 받지 않는다.
+
+`user_data_replace_on_change=True`이므로 이 스크립트 변경의 적용은 VPN EC2 교체를 유발한다.
+먼저 `AWS_PROFILE=mate-admin pulumi preview --stack shared --diff`로 EC2 및 EIP 연결 변경을
+확인한다. 기존 EIP와 서버 키가 유지되는지, 다른 자원의 변경이 섞이지 않았는지 검토하고
+VPN 중단 승인을 받은 뒤에만 적용한다. 새 EC2의 부팅·패키지 설치·SSM 키 조회 실패로 중단이
+길어질 수 있으며, SSH 규칙만 갱신하려고 전체 user data를 기존 서버에서 수동 재실행하지 않는다.
+preview는 실제 규칙이나 서버를 변경하지 않으며, 적용 후 VPN 재연결과 SSH 접속을 별도 검증한다.
