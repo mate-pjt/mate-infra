@@ -1,0 +1,100 @@
+# Root-owned immutable runtime contract. No checkout/source mount on the VM.
+x-airflow: &airflow
+  image: ${PIPELINES_IMAGE:?An approved digest is required}
+  user: "50000:0"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  # Deployment uses SIGTERM + observation, never docker stop's eventual SIGKILL.
+  stop_grace_period: 30m
+  tmpfs: [/tmp:rw,nosuid,size=512m,mode=1777, /opt/airflow:rw,nosuid,size=64m,uid=50000,gid=0]
+  volumes:
+    - type: bind
+      source: /var/lib/mate-pipelines/logs
+      target: /opt/airflow/logs
+      bind: {create_host_path: false}
+  environment: &airflow-environment
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: ${PIPELINES_DATABASE_URL:?}
+    AIRFLOW__CORE__FERNET_KEY: ${PIPELINES_FERNET_KEY:?}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${PIPELINES_JWT_SECRET:?}
+    AIRFLOW__API_AUTH__JWT_EXPIRATION_TIME: "3600"
+    AIRFLOW__API__SECRET_KEY: ${PIPELINES_FAB_SECRET_KEY:?}
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "false"
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://api:8080/execution/
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    MATE_BACKEND_BASE_URL: https://api.mate-bid.com
+    MATE_BACKEND_INGESTION_TOKEN: ${PIPELINES_INGESTION_TOKEN:?}
+    NARA_SERVICE_KEY: ${PIPELINES_NARA_SERVICE_KEY:?}
+  networks: [pipelines]
+  pids_limit: 1024
+  logging:
+    driver: local
+    options: {max-size: 10m, max-file: "3"}
+
+services:
+  metadata:
+    image: postgres:16-bookworm@sha256:bb3e1a57e5407e0a5280b4211980a5e537f4abd234a87014ac979849a78dd825
+    container_name: mate-pipelines-metadata
+    environment:
+      POSTGRES_USER: mate_airflow_admin
+      POSTGRES_DB: mate_airflow
+      POSTGRES_PASSWORD: ${PIPELINES_ADMIN_PASSWORD:?}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    volumes:
+      - mate_pipelines_metadata:/var/lib/postgresql/data
+    networks: [pipelines]
+    shm_size: 256m
+    mem_limit: 1g
+    cpus: "1"
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, pg_isready, -U, mate_airflow_admin, -d, mate_airflow]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    logging:
+      driver: local
+      options: {max-size: 10m, max-file: "3"}
+  api:
+    <<: *airflow
+    container_name: mate-pipelines-api
+    command: [api-server]
+    # Private tunnel/VPN forward only. No public listener; auth is still mandatory.
+    ports: ["127.0.0.1:18082:8080"]
+    mem_limit: 1g
+    cpus: "1"
+  scheduler:
+    <<: *airflow
+    container_name: mate-pipelines-scheduler
+    command: [scheduler]
+    environment:
+      <<: *airflow-environment
+      MATE_AIRFLOW_LOCAL_EXECUTOR_START_METHOD: spawn
+    mem_limit: 3g
+    cpus: "2"
+  processor:
+    <<: *airflow
+    container_name: mate-pipelines-processor
+    command: [dag-processor]
+    mem_limit: 1g
+    cpus: "1"
+  admin:
+    <<: *airflow
+    profiles: [admin]
+    restart: "no"
+    command: [version]
+    mem_limit: 1g
+    cpus: "1"
+
+networks:
+  pipelines:
+    name: mate_pipelines
+volumes:
+  mate_pipelines_metadata:
+    name: mate_pipelines_metadata
