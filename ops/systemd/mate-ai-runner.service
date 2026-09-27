@@ -1,0 +1,20 @@
+[Unit]
+Description=Mate shared AI deployment runner
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=mate-runner-ai
+Group=mate-runner-ai
+WorkingDirectory=/var/lib/mate-actions-ai/runner
+Environment=HOME=/var/lib/mate-actions-ai
+UMask=0077
+ExecStart=/var/lib/mate-actions-ai/runner/runsvc.sh
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=30min
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
