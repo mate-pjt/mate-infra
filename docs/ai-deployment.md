@@ -172,6 +172,22 @@ The WireGuard address must exist for the private port bind; verify VM boot order
 before activation. Failed bind causes deployment rollback instead of public
 port fallback. Reboot during a recorded replacement needs manual reconciliation.
 
+The VPN hub must explicitly forward TCP 8100 from the approved Mac peer to the
+VM peer, including established replies. The bootstrap keeps this exception
+alongside SSH, test PostgreSQL and Mailpit, before the peer-ingress DROP rule.
+VM-local readiness alone does not verify this forwarding path. No public 8100
+security-group ingress is required or permitted by this change.
+
+For an existing VPN hub, the bootstrap edit alone does not update its running
+firewall. Review and back up the root-only WireGuard config, update only the
+matching PostUp/PostDown port lists and corresponding live rules, and verify
+VPN readiness without restarting WireGuard. Preserve the existing SSH exception.
+Do not dump the config: it contains the private key. A reviewed root-only backup
+is needed for rollback. This persists across reboot; the source handles future
+EC2 creation. The instance uses `user_data_replace_on_change=True`, so a later
+Pulumi preview may propose replacement. Do not apply that replacement merely to
+reconcile this live ACL correction; review it as a separate VPN maintenance step.
+
 ## Recovery
 
 Read only non-secret deployment state and inspect targeted container names,
