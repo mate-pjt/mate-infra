@@ -94,22 +94,88 @@ def test_broader_effective_sudo_is_rejected(monkeypatch, entry):
         runner.validate_effective_sudo(granted=True)
 
 
-def test_exact_effective_sudo_is_accepted(monkeypatch):
-    text = "User mate-pipelines-deploy may run the following commands on fixture:\n    (root : root) NOPASSWD: NOSETENV: /usr/local/sbin/mate-deploy-pipelines\n"
+@pytest.mark.parametrize("tags", ["NOPASSWD: NOSETENV:", "NOSETENV: NOPASSWD:"])
+def test_exact_effective_sudo_is_accepted(monkeypatch, tags):
+    text = (
+        "User mate-pipelines-deploy may run the following commands on fixture:\n"
+        f"    (root : root) {tags} /usr/local/sbin/mate-deploy-pipelines\n"
+    )
     monkeypatch.setattr(
         runner.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, text, "")
     )
     runner.validate_effective_sudo(granted=True)
 
 
-def test_ungranted_account_must_have_no_sudo_rights(monkeypatch):
-    text = "User mate-pipelines-deploy is not allowed to run sudo on fixture."
+@pytest.mark.parametrize("returncode", [0, 1])
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "User mate-pipelines-deploy is not allowed to run sudo on mate-service.\n",
+        "User mate-pipelines-deploy may not run sudo on fixture.example.\n",
+    ],
+)
+def test_ungranted_account_must_have_no_sudo_rights(monkeypatch, returncode, stream, text):
     monkeypatch.setattr(
-        runner.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", text)
+        runner.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(
+            a, returncode, text if stream == "stdout" else "", text if stream == "stderr" else ""
+        ),
     )
     runner.validate_effective_sudo(granted=False)
     with pytest.raises(RuntimeError):
         runner.validate_effective_sudo(granted=True)
+
+
+@pytest.mark.parametrize("returncode", [0, 1, 2, 127, -9])
+@pytest.mark.parametrize(
+    "stdout,stderr",
+    [
+        ("", ""),
+        ("", "sudo: authentication is required"),
+        ("User other-runner is not allowed to run sudo on mate-service.", ""),
+        ("User mate-pipelines-deploy is not allowed to run sudo on", ""),
+        (
+            "User mate-pipelines-deploy is not allowed to run sudo on mate-service.",
+            "error",
+        ),
+        ("User mate-pipelines-deploy is not allowed to run sudo on ", "mate-service."),
+        (
+            "User mate-pipelines-deploy is not allowed to run sudo on mate-service.\n",
+            "sudo: policy plugin failed",
+        ),
+        (
+            "User mate-pipelines-deploy is not allowed to run sudo on mate-service.\n"
+            "User mate-pipelines-deploy may run the following commands on mate-service:\n"
+            "    (ALL) NOPASSWD: ALL\n",
+            "",
+        ),
+        ("User mate-pipelines-deploy may run the following commands on mate-service:\n", ""),
+    ],
+)
+def test_ungranted_sudo_unknown_or_mixed_output_is_rejected(
+    monkeypatch, returncode, stdout, stderr
+):
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a, returncode, stdout, stderr),
+    )
+    with pytest.raises(RuntimeError):
+        runner.validate_effective_sudo(granted=False)
+
+
+@pytest.mark.parametrize("returncode", [2, 127, -9])
+def test_ungranted_sudo_unexpected_exit_is_rejected_even_with_denial(monkeypatch, returncode):
+    text = "User mate-pipelines-deploy is not allowed to run sudo on mate-service."
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a, returncode, text, ""),
+    )
+    with pytest.raises(RuntimeError):
+        runner.validate_effective_sudo(granted=False)
 
 
 @pytest.mark.parametrize(

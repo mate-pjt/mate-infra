@@ -83,12 +83,16 @@ def validate_effective_sudo(*, granted):
         timeout=30,
     )
     output = result.stdout + result.stderr
+    # sudo-rs 0.2.13은 명시적인 '권한 없음' 조회도 exit 0을 반환한다.
+    # 종료 코드만으로 성공 처리하지 않고, 다른 권한/오류가 섞이지 않은 한 줄만 인정한다.
     if (
-        result.returncode == 1
+        result.returncode in {0, 1}
         and not granted
-        and re.search(
-            rf"(?:User|user) {re.escape(USER)} (?:is not allowed to run sudo|may not run sudo)",
-            output,
+        and (bool(result.stdout.strip()) != bool(result.stderr.strip()))
+        and re.fullmatch(
+            rf"(?:User|user) {re.escape(USER)} "
+            r"(?:is not allowed to run sudo|may not run sudo) on [A-Za-z0-9][A-Za-z0-9_.-]*\.?",
+            output.strip(),
         )
     ):
         return
