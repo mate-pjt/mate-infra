@@ -1,0 +1,20 @@
+[Unit]
+Description=Mate pipelines immutable deployment runner
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=mate-pipelines-deploy
+Group=mate-pipelines-deploy
+WorkingDirectory=/var/lib/mate-actions-pipelines/runner
+Environment=HOME=/var/lib/mate-actions-pipelines
+UMask=0077
+ExecStart=/var/lib/mate-actions-pipelines/runner/runsvc.sh
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=30min
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
