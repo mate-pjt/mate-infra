@@ -181,8 +181,8 @@ def test_vpn_gateway_uses_minimum_network_access(pulumi_mocks, instance_type: st
     assert elastic_ip.inputs["domain"] == "vpc"
 
 
-def test_wireguard_peer_forwarding_is_limited_to_mac_test_database() -> None:
-    """피어 간 전달은 Mac의 테스트 DB 접속과 해당 연결의 응답으로 한정한다."""
+def test_wireguard_peer_forwarding_is_limited_to_mac_vm_services() -> None:
+    """Mac의 VM SSH·테스트 DB·메일·공유 OCR과 그 응답만 허용한다."""
     user_data = _build_user_data(
         config=_vpn_config(),
         region="ap-northeast-2",
@@ -201,11 +201,11 @@ def test_wireguard_peer_forwarding_is_limited_to_mac_test_database() -> None:
     ]
     request = (
         "iptables -A FORWARD -i %i -o %i -s 10.60.0.3/32 -d 10.60.0.2/32 "
-        "-p tcp -m multiport --dports 15432,1025,8025 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT"
+        "-p tcp -m multiport --dports 22,15432,1025,8025,8100 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT"
     )
     response = (
         "iptables -A FORWARD -i %i -o %i -s 10.60.0.2/32 -d 10.60.0.3/32 "
-        "-p tcp -m multiport --sports 15432,1025,8025 -m conntrack --ctstate ESTABLISHED -j ACCEPT"
+        "-p tcp -m multiport --sports 22,15432,1025,8025,8100 -m conntrack --ctstate ESTABLISHED -j ACCEPT"
     )
     drop = "iptables -A FORWARD -i %i -j DROP"
     rds = "iptables -A FORWARD -i %i -d 10.50.0.0/16 -p tcp --dport 5432 -j ACCEPT"
