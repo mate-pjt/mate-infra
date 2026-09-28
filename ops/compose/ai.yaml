@@ -1,0 +1,52 @@
+name: mate-ai
+services:
+  ai:
+    image: ${MATE_AI_IMAGE:?immutable image required}
+    platform: linux/amd64
+    container_name: mate-ai
+    # One service needs no per-release network; digest project names must not leak subnets.
+    network_mode: bridge
+    labels:
+      io.mate.managed: ai-v1
+    user: "10001:10001"
+    ports:
+      - "127.0.0.1:8100:8000"
+      - "10.60.0.2:8100:8000"
+    environment:
+      MATE_OCR_ENVIRONMENT: production
+      MATE_OCR_PROVIDER: paddle
+      MATE_OCR_INTERNAL_TOKEN: ${MATE_AI_TOKEN:?shared token required}
+      MATE_OCR_DOWNLOAD_ALLOWED_HOSTS: ${MATE_AI_DOWNLOAD_HOSTS:?exact hosts required}
+      MATE_OCR_MINIMUM_CONFIDENCE: ${MATE_AI_CONFIDENCE:?confidence required}
+      MATE_OCR_ALLOW_HTTP_DOWNLOAD: "false"
+      PADDLE_PDX_CACHE_HOME: /models
+      PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK: "True"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      HOME: /tmp
+    # Model files stay inside this exact image; no persistent mount may mask them.
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,size=256m,uid=10001,gid=10001,mode=700
+      - /models/locks:rw,noexec,nosuid,size=16m,uid=10001,gid=10001,mode=700
+      - /models/func_ret:rw,noexec,nosuid,size=16m,uid=10001,gid=10001,mode=700
+      - /models/temp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=700
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 256
+    cpus: 4
+    mem_limit: 6g
+    shm_size: 256m
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+    stop_grace_period: 45s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
