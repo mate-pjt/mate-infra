@@ -55,6 +55,8 @@ class RecordingMocks(pulumi.runtime.Mocks):
                 state[f"dkimDnsTokenValue{index}"] = f"dkim-{index}.dkim.amazonses.com"
         elif args.typ == "aws:sesv2/configurationSet:ConfigurationSet":
             state["arn"] = f"arn:aws:ses:ap-northeast-2:123456789012:configuration-set/{args.name}"
+        elif args.typ == "aws:sns/topic:Topic":
+            state["arn"] = f"arn:aws:sns:ap-northeast-2:123456789012:{args.inputs['name']}"
         elif args.typ == "pulumi:pulumi:StackReference":
             state["outputs"] = {
                 "vpcId": "mock-vpc",
