@@ -75,7 +75,7 @@ def _resource_named(
 
 @pytest.mark.parametrize("instance_type", ["t4g.nano", "t4g.micro"])
 def test_vpn_gateway_uses_minimum_network_access(pulumi_mocks, instance_type: str) -> None:
-    """인스턴스 크기를 바꿔도 SSM 관리와 RDS 전용 접근 및 기존 키를 유지함"""
+    """인스턴스 크기를 바꿔도 공개 SSH 없이 VPN·SSM 관리와 기존 키를 유지함"""
     _deploy_vpn(instance_type)
     resources = pulumi_mocks.resources
 
@@ -132,6 +132,11 @@ def test_vpn_gateway_uses_minimum_network_access(pulumi_mocks, instance_type: st
     assert wireguard_ingress.inputs["ipProtocol"] == "udp"
     assert wireguard_ingress.inputs["fromPort"] == 51820
     assert wireguard_ingress.inputs["toPort"] == 51820
+    assert [
+        resource.name
+        for resource in resources
+        if resource.typ == "aws:vpc/securityGroupIngressRule:SecurityGroupIngressRule"
+    ] == ["mate-shared-vpn-wireguard-ingress"]
 
     instance = _resource_named(
         resources,
@@ -215,6 +220,8 @@ def test_wireguard_peer_forwarding_is_limited_to_mac_vm_services() -> None:
     assert up[: up.index(drop)] == [rds, request, response]
     assert [rule for rule in up if "-i %i -o %i" in rule] == [request, response]
     assert down == [rule.replace(" -A ", " -D ", 1) for rule in up]
+    assert "cat > /etc/wireguard/wg0.conf <<EOF" in user_data
+    assert "systemctl enable --now wg-quick@wg0" in user_data
 
 
 def test_wireguard_bootstrap_script_has_valid_bash_syntax() -> None:
