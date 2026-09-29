@@ -17,7 +17,7 @@ YAML에 이 생성형 키를 다시 적지 않는다. BackendParametersConfig는
 테스트에는 SES 설정을 생성하지 않는다. SMTP host/port는 테스트 SSM에서 관리하고
 Mailpit 허용 호스트/포트는 실행 환경에서 별도로 지정한다.
 
-## Backend MAT-233 구현 계약
+## Backend 전송 계약
 
 - 운영에서 SES v2 SendEmail API와 기본 AWS SDK credential chain을 사용한다.
 - VM credential_process가 공급하는 Roles Anywhere 임시 자격 증명을 사용한다.
@@ -29,20 +29,32 @@ Mailpit 허용 호스트/포트는 실행 환경에서 별도로 지정한다.
   제거한다. dev의 SMTP host/port 필수 검사와 Mailpit 전용 경계는 유지한다.
 - 테스트/로컬의 SMTP와 운영의 SES 선택을 명시하고 SMTP로 조용히 fallback하지 않는다.
 
-## 적용 상태와 배포 전 확인
+## 운영 알림과 배포 전 확인
 
-2026-09-23: prod 인프라를 적용했다. SES identity/DKIM/MAIL FROM 인증 모두 성공,
-Configuration Set·Cloudflare DNS 5개·발송 IAM 정책·SSM 공급 설정이 생성됐다.
-IAM 발송 권한 시뮬레이션은 allowed지만 실제 메일 전송은 하지 않았다.
-ProductionAccessEnabled=false(샌드박스), SendingEnabled=true,
-일일 한도 200/초당 1이다. 일반 수신자 발송을 위한 AWS 운영 사용 승인은 별도다.
-Backend MAT-233 구현이 남아 있어 운영 앱 실행·발송 완료로 간주하지 않는다.
+### 반송·신고 알림
+
+`email:feedbackEmail`을 prod에 설정하면 기존 SES 도메인의 Bounce/Complaint 알림을
+전용 Standard SNS 토픽과 운영 이메일 구독으로 연결한다. SES의 계정·configuration set
+수신 억제와 별개로 사람이 알림을 확인하는 경로이며 앱의 자동 재발송을 추가하지 않는다.
+토픽 게시 권한은 SES 서비스와 현재 계정의 정확한 identity ARN으로 제한한다.
+원본 이메일 헤더는 포함하지 않지만 알림에는 수신 주소 등 운영상 민감한 메타데이터가
+있을 수 있으므로 접근이 제한된 팀 메일함만 사용한다.
+
+SNS 확인 메일에서 담당자가 직접 구독을 승인해야 한다. Pulumi 생성 성공이나
+`PendingConfirmation`은 알림 수신 완료가 아니다. 토큰/확인 URL을 로그나 채팅으로
+전달하지 않는다. 미확인 email 구독은 AWS가 unsubscribe를 허용하지 않을 수 있으므로
+파괴·재생성을 복구 수단으로 사용하지 않는다. 기존 email feedback forwarding은 유지한다.
+
+운영 담당자는 반송·신고 알림과 SES 평판을 확인하고, 신고 주소에 대한 추가 발송을
+중지하며 원인을 조사한다. 이 운영 절차와 실제 수신 동의 정책을 확인한 뒤 production
+access를 신청한다. AWS의 심사 대기와 승인 완료를 구분하고, sandbox 해제만으로
+앱의 첫 운영 기동이나 수신함 도착 검증을 완료했다고 판단하지 않는다.
 
 1. mate-admin 로그인과 계정을 확인한다.
 2. 기존 shared/prod 상태와 SES·DNS 리소스의 실제 소유권을 비교한다. 기존 RDS 등
    관련 없는 자원 삭제/교체가 포함된 전체 up을 실행하지 않는다.
 3. 승인된 계획으로 SES/DNS/IAM/SSM을 적용하고 DNS 인증 성공을 확인한다.
 4. 해당 리전의 production access, sending enabled, quota 및 반송/신고 처리 정책을 확인한다.
-5. Backend MAT-233 구현과 설정 검증 후 승인된 수신자에 한해 발송을 검증한다.
+5. Backend 전송 구현과 설정 검증 후 승인된 수신자에 한해 발송을 검증한다.
 
 이 문서는 설정 계약이며 백엔드 코드 구현이나 운영 사용 승인을 대신하지 않는다.

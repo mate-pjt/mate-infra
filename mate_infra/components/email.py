@@ -33,6 +33,8 @@ class Email(pulumi.ComponentResource):
         config: EmailConfig,
         opts: pulumi.ResourceOptions | None = None,
     ) -> None:
+        if config.feedback_email is not None and context.stack != "prod":
+            raise ValueError("SES 반송·신고 알림은 prod에서만 관리합니다.")
         super().__init__(
             "mate:components:Email",
             name,
@@ -101,6 +103,58 @@ class Email(pulumi.ComponentResource):
 
         self.configuration_set_name = configuration.configuration_set_name
         self.configuration_set_arn = configuration.arn
+        if config.feedback_email is not None:
+            # 운영 알림 경로만 추가하며 기존 발송 identity/configuration set은 유지한다.
+            feedback_options = pulumi.ResourceOptions(parent=self, protect=True)
+            topic = aws.sns.Topic(
+                f"{name}-feedback",
+                name=context.resource_name("ses-feedback"),
+                tags=context.resource_tags("ses-feedback"),
+                opts=feedback_options,
+            )
+            policy = aws.sns.TopicPolicy(
+                f"{name}-feedback-policy",
+                arn=topic.arn,
+                policy=pulumi.Output.json_dumps(
+                    {
+                        "Version": "2012-10-17",
+                        "Statement": [
+                            {
+                                "Sid": "AllowExactSesIdentity",
+                                "Effect": "Allow",
+                                "Principal": {"Service": "ses.amazonaws.com"},
+                                "Action": "sns:Publish",
+                                "Resource": topic.arn,
+                                "Condition": {
+                                    "StringEquals": {
+                                        "AWS:SourceAccount": caller.account_id,
+                                        "AWS:SourceArn": self.identity_arn,
+                                    }
+                                },
+                            }
+                        ],
+                    }
+                ),
+                opts=feedback_options,
+            )
+            aws.sns.TopicSubscription(
+                f"{name}-feedback-email",
+                topic=topic.arn,
+                protocol="email",
+                endpoint=config.feedback_email,
+                endpoint_auto_confirms=False,
+                opts=pulumi.ResourceOptions(parent=self, protect=True, depends_on=[policy]),
+            )
+            for notification_type in ("Bounce", "Complaint"):
+                aws.ses.IdentityNotificationTopic(
+                    f"{name}-feedback-{notification_type.lower()}",
+                    identity=identity.email_identity,
+                    notification_type=notification_type,
+                    topic_arn=topic.arn,
+                    # 알림은 운영 메타데이터만 다루며 원본 메일 헤더를 추가하지 않는다.
+                    include_original_headers=False,
+                    opts=pulumi.ResourceOptions(parent=self, protect=True, depends_on=[policy]),
+                )
         dkim_pairs = (
             (
                 identity.dkim_dns_token_name1,

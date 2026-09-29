@@ -4,6 +4,7 @@ config:
   aws-native:allowedAccountIds:
     - "777171525176"
   email:domain: mate-bid.com
+  email:feedbackEmail: team.matespace@gmail.com
   edge:accountId: 843cd37d158e717775a6c3b9d24187d6
   edge:zoneId: 5d1c9dcd6c81aae90da1b854882e9474
   edge:domain: mate-bid.com
@@ -31,6 +32,7 @@ config:
     mate.jwt.current-key.id: prod-v1
     spring.datasource.username: mate_prod_app
     mate.auth.http.frontend-origin: https://mate-bid.com
+    mate.auth.http.allowed-frontend-origins: https://mate-bid.com
     mate.auth.google.redirect-uri: https://api.mate-bid.com/api/v1/auth/oauth/google/callback
     mate.auth.google.client-id: 1078552875836-j6kb53e48sfotqlqqvi72q9utd1ru2ah.apps.googleusercontent.com
     mate.company-document.ocr.base-url: http://10.60.0.2:8100
