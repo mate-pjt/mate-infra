@@ -65,6 +65,23 @@ SSM 리소스의 `allowed_pattern`도 형식 조건을 지정한다.
 VM loopback 18080, test API는 18081로 전달한다. Tunnel token 출력은 Pulumi secret이다.
 토큰 파일을 VM에 전달하고 권한을 설정하는 작업은 별도다.
 
+### 팀 전용 Mailpit
+
+`edge:mailpitAccess`가 없으면 Mailpit DNS, Access, ingress를 만들지 않는다.
+설정할 때는 `teamName`(Access 조직의 bare slug), `identityProviderId`(기존
+One-time PIN UUID), `allowedEmails`(소문자 exact 이메일 목록)가 모두 필요하다.
+`sessionDuration`은 선택 값이며 기본 `24h`, 허용 값은 `30m`, `1h`, `8h`, `24h`다.
+
+shared `Edge`는 이메일 allowlist 정책, OTP 전용 Access 앱, 프록시 DNS,
+`mailpit.<edge:domain>` → `http://127.0.0.1:8025` ingress를 관리한다.
+Mailpit ingress에만 Access JWT audience/issuer 검증을 설정한다. 기존 API는
+이 인증 정책의 영향을 받지 않으며 SMTP 1025는 공개하지 않는다.
+
+이미 대시보드에서 만든 Access 앱/정책은 **먼저 기존 자원을 import**해야 한다.
+새 Access 앱을 중복 생성하거나 공개 경로를 먼저 추가하지 않는다.
+이메일 허용은 메일함 전체 접근 권한이며, 해당 수신자의 메일만 격리하는 기능이 아니다.
+자세한 권한·가져오기·검증 순서는 [Mailpit runbook](mailpit-access.md)을 따른다.
+
 ## prod 데이터베이스·메일 설정
 
 `database` 필수 키는 `databaseName`, `engineVersion`, `instanceClass`,
