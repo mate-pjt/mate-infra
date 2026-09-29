@@ -31,7 +31,7 @@ config:
   edge:zoneId: 5d1c9dcd6c81aae90da1b854882e9474
   edge:domain: mate-bid.com
   edge:publishTestApi: true
-  edge:publishProdApi: false
+  edge:publishProdApi: true
   edge:mailpitAccess:
     teamName: divine-shadow-622d
     identityProviderId: 54b5b085-6ad6-4e08-8551-2fcac92c3d48
