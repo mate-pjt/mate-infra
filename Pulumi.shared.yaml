@@ -32,3 +32,9 @@ config:
   edge:domain: mate-bid.com
   edge:publishTestApi: true
   edge:publishProdApi: false
+  edge:mailpitAccess:
+    teamName: divine-shadow-622d
+    identityProviderId: 54b5b085-6ad6-4e08-8551-2fcac92c3d48
+    allowedEmails:
+      - team.matespace@gmail.com
+    sessionDuration: 24h

@@ -27,6 +27,12 @@ class RecordingMocks(pulumi.runtime.Mocks):
         """Provider 함수 호출에 테스트용 조회 결과를 반환"""
         if "getZeroTrustTunnelCloudflaredToken" in args.token:
             return {"token": "mock-token-never-a-real-secret"}, []
+        if "getZeroTrustAccessIdentityProvider" in args.token:
+            return {
+                "id": args.args["identityProviderId"],
+                "type": "onetimepin",
+                "name": "One-time PIN",
+            }, []
         if args.token == "aws:index/getCallerIdentity:getCallerIdentity":
             return {
                 "accountId": "123456789012",
@@ -49,6 +55,8 @@ class RecordingMocks(pulumi.runtime.Mocks):
         self.resources.append(args)
 
         state = dict(args.inputs)
+        if args.typ == "cloudflare:index/zeroTrustAccessApplication:ZeroTrustAccessApplication":
+            state["aud"] = "mailpit-mock-audience"
         if args.typ == "aws-native:ses:EmailIdentity":
             for index in range(1, 4):
                 state[f"dkimDnsTokenName{index}"] = f"dkim-{index}._domainkey.example.com"

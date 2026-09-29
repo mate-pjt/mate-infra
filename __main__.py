@@ -90,6 +90,8 @@ if context.stack == "shared":
 
     pulumi.export("tunnelId", edge.tunnel_id)
     pulumi.export("tunnelToken", edge.tunnel_token)
+    if edge.mailpit_url is not None:
+        pulumi.export("mailpitUrl", edge.mailpit_url)
     pulumi.export("vpcId", network.vpc_id)
     pulumi.export("databaseSubnetIds", network.database_subnet_ids)
     pulumi.export("vpnInstanceId", vpn.instance_id)
