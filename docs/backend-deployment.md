@@ -149,6 +149,79 @@ host root 우회를 사용하지 않는다. `PREPARED`는 계정·파일·권한
 
 ## 읽기 전용 확인
 
+### 운영 수집 API 경계 (MAT-251)
+
+Pipelines는 기존 운영 공개 HTTPS API를 사용한다. HAProxy의 prod frontend는
+`/internal/v1/nara/` 아래에서도 [수집 호출 목록](pipelines-deployment.md#운영-backend-수집-경로-mat-251)에
+있는 정확한 경로와 GET/POST 조합만 Backend로 전달한다. 전체 prefix를 공개하지 않으며,
+수집과 무관한 내부 관리 경로와 Actuator, `/api/internal`, `/api/v1/internal` 차단을 유지한다.
+test frontend는 수집 경로까지 계속 404로 차단한다. `/api/v1/admin`의 기존 앱 인증 계약은 변경하지 않는다.
+
+허용 목록은 원문 경로를 대소문자 구분하여 비교한다. 끝의 slash, 추가 suffix, dot segment,
+percent-encoded 경로를 허용 경로로 정규화하지 않는다. 차단 판정에서는 URL decode한
+내부 prefix와 중복 slash도 검사한다. query는 경로 허용 판단에 사용하지 않고 본문과 함께 전달한다.
+Authorization header는 생성하거나 대체하지 않는다. `backend.yaml`의
+`--mate.internal-api.token-required=true`와 기존 `InternalApiTokenFilter`가 정확한 서비스
+Bearer token을 검사하며, 인증 누락·불일치 시 Backend가 401로 거절한다.
+
+허용된 요청도 기존 `routes.map`의 prod 활성 슬롯으로 전달한다. map 전환과 연결 drain은
+기존 배포 계약을 따르며, 이번 변경은 프록시 재시작이나 VM 설정 적용을 수행하지 않는다.
+
+2026-09-30 KST 독립 테스트 결과는 다음 경계로 구분한다.
+
+- Infra 설정·배포 회귀 **75 PASS**, 실제 HAProxy 검사 **9 PASS**다. 고정 HAProxy 이미지의
+  설정 parser와 합성 backend로 GET 12개/POST 49개 대표 URL, 메서드·query·본문·인증 header 전달,
+  합성 인증의 정상 200/누락·불일치·non-Bearer 401, 기존 차단 matrix와 진행 요청 보존을 확인했다.
+  PostgreSQL 역할 검사 1개는 명시적으로 제외했다. 이 합성 인증은 실제 Spring 인증 검증이 아니다.
+- Backend 대상 main은 `323058b5d57a17fefed50caa740eb832c12fb030`이다. 실제 검사한 로컬 HEAD
+  `44e48aafcad050b0dc816fe4954d78ebfcc79837`와 전체 Git tree
+  `ece70a41aa80300f92b388adccc0f4a85876534b`가 같고, 실행 전후 working tree는 깨끗했다.
+  독립 테스트 대화에서 `.agents/bin/gradle-safe test`로 아래 **Spring MVC 7클래스 55 PASS**를
+  확인했다(실패·오류·skip 모두 0). `test`는 이전 결과 재사용 없이 실제 실행됐다.
+  `SecurityConfig`·`InternalApiTokenFilter`·MockMvc 경계에서 정상 token 통과, 누락·불일치·
+  필수 token 미설정 시 401/C004와 대표 거절 요청의 use case 미호출, 사용자 JWT·health 회귀를 검사했다.
+
+| Spring MVC 테스트 클래스 | PASS |
+| --- | ---: |
+| `HealthEndpointRequiredTokenSecurityTest` | 3 |
+| `HealthEndpointOptionalTokenSecurityTest` | 1 |
+| `UserAccessTokenSecurityTest` | 10 |
+| `BidNoticeBaseAmountOperationsSecurityTest` | 4 |
+| `BidNoticeListSourcePayloadControllerSecurityTest` | 5 |
+| `BidNoticeListSourcePayloadControllerRequiredTokenMissingSecurityTest` | 1 |
+| `BidNoticeListSourcePayloadControllerTest` | 31 |
+
+별도 probe에서는 `/./actuator/health`, `/x/../actuator/health`, `/%2e/actuator/health`,
+`/./internal/v1/nara/a-value-component-definitions/41/approval`처럼 **prefix 앞 dot segment**가
+변경 전후 모두 prod/test 프록시를 통과하는 기존 공백을 재현했다. 이는 합성 backend 도달 근거이며,
+이번 변경의 신규 회귀나 실제 Spring 인증 우회를 확인한 것은 아니다. 기존 matrix의 dot segment 검사는
+`/nara/` 뒤에 삽입한 경우다. 따라서 비정규 URI를 포함한 전체 내부 관리 경로 차단 완료를 주장하지 않는다.
+
+HAProxy와 실제 Spring을 연결한 end-to-end 검사, 비정규 URI의 실제 servlet/firewall 처리,
+VM·Cloudflare·TLS 경유 연결, 운영 token 일치·SSM 준비, production profile 기동, DB 적재·실수집은
+미검증이다. 전체 Backend suite나 61개 endpoint 각각의 업무 처리를 검증한 것도 아니다.
+이 결과만으로 운영 수집 완료를 선언하지 않으며, Backend → Airflow JWT 발급·만료 문제도 별도 미해결이다.
+
+최초 1회 공식 registry(Docker Hub)에서 아래 고정 digest 이미지를 준비한다. 이 준비 단계만
+외부 registry에 접속한다. Python 값은 `tests/test_haproxy_routing.py`, HAProxy 값은
+`ops/compose/proxy.yaml` 기준이다. fixture는 `--pull=never`이므로 두 이미지가 로컬 캐시에 있어야 한다.
+이후 검사 컨테이너는 외부 네트워크·호스트 포트·운영 volume 없이 격리해 실행한다.
+
+```bash
+docker pull python:3.14-alpine@sha256:c6ead215bfd31f1e433d968853b7a769989117115b728874824e6c0a27cb96fc
+docker pull haproxy:3.2-alpine@sha256:6343ce34a132a5dceaa24767d739df2bd519f8f7c1079ae39e4821334e8eb42e
+```
+
+로컬 focused 검증:
+
+```bash
+.venv/bin/ruff check tests/test_haproxy_routing.py
+.venv/bin/pytest -q tests/test_ops_contract.py tests/test_pipelines_compose.py tests/test_deploy.py tests/test_deploy_prod.py
+MATE_DOCKER_TESTS=1 .venv/bin/pytest -q tests/test_haproxy_routing.py tests/test_docker_integration.py -k 'not postgres'
+```
+
+### VM 상태 조회
+
 VM에서 실행한다. green/blue 중 실제 활성 슬롯을 확인해서 조회한다.
 
 ```bash

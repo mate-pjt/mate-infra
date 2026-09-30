@@ -67,6 +67,42 @@ LocalExecutor와 scheduler 전용 spawn, example DAG 비활성화, 새 DAG pause
 Backend 목적지는 **`https://api.mate-bid.com`으로 고정**하며 테스트 주소·localhost fallback을 허용하지 않는다.
 실제 운영 endpoint의 준비와 ingestion 인증 검증은 첫 활성화 gate다.
 
+### 운영 Backend 수집 경로 (MAT-251)
+
+Pipelines → Backend는 이 공개 API와 `MATE_BACKEND_INGESTION_TOKEN`의 서비스 Bearer 인증을 사용한다.
+HAProxy prod만 아래 호출을 허용하며 Backend의 필수 token 검사는 유지한다. 별도 내부 네트워크나
+test 경로 허용을 추가하지 않는다. 경로 기준은 `mate-pipelines`의 `0f8bb06`에 있는
+`components/mate_pipelines/{nara,backend,backfill,base_amount,bid_notice_enrichment,bid_result,purchase_item,license_limit}`
+호출 코드다. 신규 호출은 이 목록과 HAProxy 회귀 검증을 함께 갱신해야 한다.
+
+모든 경로의 공통 prefix는 `/internal/v1/nara/`다. `{id}`는 양의 십진수이고,
+`{operation}`은 `BID_NOTICE_LIST`, `LICENSE_LIMIT`, `PARTICIPATION_REGION`, `BASE_AMOUNT`,
+`PURCHASE_ITEM`, `BID_RESULT` 중 하나다. 표의 `a|b`는 나열된 선택지만 뜻하며 임의 하위 경로를 허용하지 않는다.
+
+| 메서드 | prefix 이후 경로 | 목적 |
+| --- | --- | --- |
+| POST | `source-payloads`, `bid-notice-license-limits/source-payloads/ingest`, `bid-notice-participation-regions/source-payloads`, `bid-notice-base-amounts/source-payloads`, `bid-notice-purchase-items/source-payloads`, `bid-result-source-payloads`, `industry-master/source-payloads/ingest` | 원문 수락 |
+| POST | `collection-runs`, `base-amount-recheck-runs`, `bid-result-recheck-runs` | 수집 실행 생성 |
+| GET | `collection-runs/{id}/operations/{operation}/readiness` | 처리 상태 조회 |
+| POST | `collection-runs/{id}/operations/{operation}/{complete\|failure}` | 단계 종료 보고 |
+| POST | `collection-runs/{id}/operations/PURCHASE_ITEM/targets`, `collection-runs/{id}/operations/BID_RESULT/detail-targets` | 상세 대상 확정 |
+| GET | `collection-runs/{id}/operations/{PURCHASE_ITEM\|BID_RESULT}/unresolved-targets` | 미처리 대상 조회 |
+| GET | `bid-notices/license-limit-collection-targets`, `base-amount-collection-requests/pending` | 수집 대상 조회 |
+| POST | `base-amount-collection-requests/{id}/claim`, `purchase-item-collection-requests/{id}/{claim\|complete\|failure}` | 수동 요청 처리 |
+| POST | `bid-notices/base-amount-collection-failures`, `bid-notice-purchase-items/collection-failures`, `bid-result-targets/{id}/failures` | 대상 실패 보고 |
+| GET | `range-collection/attempts/{id}/{progress\|notices}` | 범위 시도 현황·동결 공고 조회 |
+| POST | `range-collection/attempts/{id}/{claim\|lease-renewals\|terminal}` | 범위 시도 소유·종료 |
+| POST | `range-collection/attempts/{id}/operations/{operation}/{completions\|failures}` | 범위 단계 보고 |
+| POST | `range-collection/attempts/{id}/initial-targets/{BASE_AMOUNT\|A_VALUE\|BID_RESULT_SUMMARY}` | 최초 상세 대상 확정 |
+
+정규 경로 기준으로 같은 나라장터 prefix의 A값 정의 승인·거절 등 관리 기능은 허용하지 않는다. URI를 허용 경로로
+정규화하거나 대소문자를 무시하지 않으며, query와 JSON 본문은 기존 Backend 계약대로 전달한다.
+합성 인증과 실제 Spring MVC 인증 검사, prefix 앞 dot-segment의 기존 차단 공백은
+[검증 근거와 한계](backend-deployment.md#운영-수집-api-경계-mat-251)에 구분해 기록한다.
+로컬 프록시 검증은 실제 운영 연결·수집 완료를 의미하지 않는다.
+
+### Airflow 접근과 반대 방향 인증
+
 UI/API는 `127.0.0.1:18082`만 publish한다. VPN을 통한 SSH forwarding 등 private 경로로 접근해야 한다.
 인터넷 공개/Cloudflare 공개 route는 이 변경에 없다. FAB Auth Manager를 사용하며 기본 관리자 계정을 만들지 않는다.
 운영자가 별도 승인 단계에서 `airflow users create`로 명시적 관리자를 만들고 최소 권한 API 계정을 정해야 한다.
@@ -75,6 +111,7 @@ UI/API는 `127.0.0.1:18082`만 publish한다. VPN을 통한 SSH forwarding 등 p
 API token 만료는 3600초로 두며 무기한 token 편법은 없다. 현재 Backend의 고정 Bearer 문자열은
 이 만료 token을 자동 갱신하지 못한다. 발급/갱신/동시 갱신/실패 처리 구현과 권한 검증이 끝나기 전에는
 관리자 trigger 연동 및 실제 수집이 완료되었다고 판단하지 않는다. Backend 수정은 별도 작업이다.
+이 Backend → Airflow JWT 발급·만료 문제는 MAT-251의 Pipelines → Backend 수집 경로 수정으로 해결되지 않는다.
 
 ## 기존 작업을 자르지 않는 idle-only 배포
 
