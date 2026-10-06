@@ -29,6 +29,8 @@ config:
   # 백엔드 일반 설정 — 버킷 이름과 운영 DB URL은 리소스 출력으로 생성
   # 운영 인증·외부 API·메일·OCR 비밀값은 미설정: 테스트 키를 복사하지 않는다.
   backend:plainParameters:
+    mate.api.airflow.base-url: http://127.0.0.1:18082
+    mate.api.airflow.username: mate-backend-dispatch
     mate.jwt.current-key.id: prod-v1
     spring.datasource.username: mate_prod_app
     mate.auth.http.frontend-origin: https://mate-bid.com
@@ -36,7 +38,10 @@ config:
     mate.auth.google.redirect-uri: https://api.mate-bid.com/api/v1/auth/oauth/google/callback
     mate.auth.google.client-id: 1078552875836-j6kb53e48sfotqlqqvi72q9utd1ru2ah.apps.googleusercontent.com
     mate.company-document.ocr.base-url: http://10.60.0.2:8100
+  backend:mate.api.airflow.password:
+    secure: AAABAEV4pSNzcPiMh9IoRtgBuIJapr55Wm7vikUBfxod2BymFBety8EL1Axw9sMU98eQw8tj7QQ/LeXjCiDXXg9Rqq4Hs1jUfGsphPv5g0OXmw+xHaFSQ6CGUZaETweH
   backend:secretParameterVersions:
+    mate.api.airflow.password: 1
     mate.jwt.current-key.base64-key: 1
     mate.auth.oauth-security.encryption-key: 1
     mate.notification-email.verification-key: 1
