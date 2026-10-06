@@ -156,6 +156,143 @@ API token 만료는 3600초로 두며 무기한 token 편법은 없다. 현재 B
 
 ## 검증 명령과 한계
 
+### Backend → Airflow 전용 계정 준비 (MAT-253)
+
+이 절차의 코드 완료는 VM 설치·계정 생성·SSM 게시·Backend 배포 완료를 뜻하지 않는다.
+각 운영 단계는 별도 적용 승인 후 수행한다. 신규 Backend(MAT-252)가 자동 배포되는 경우
+**실제 계정과 세 SSM 설정 준비를 Backend main 병합보다 먼저 완료**해야 한다.
+Airflow의 JWT 서명 키는 Backend에 전달하지 않는다.
+
+계정은 `mate-backend-dispatch`, 단일 전용 역할은 `MateBackendDispatcher`다.
+FAB 계정 속성은 first name `Mate`, last name `Backend Dispatcher`, 이메일
+`mate-backend-dispatch@localhost.invalid`, active 상태로 고정한다. 이메일은 알림 수신 주소가 아니다.
+Admin/User/Op/Viewer 및 글로벌 `DAGs`/`DAG Runs` 권한을 함께 부여하지 않는다.
+
+| DAG | 정확한 resource/action |
+| --- | --- |
+| `mate-base-amount-manual` | `DAG:<id>` / `can_edit`, `DAG Run:<id>` / `can_create` |
+| `nara_bid_notice_purchase_item_manual` | `DAG:<id>` / `can_edit`, `DAG Run:<id>` / `can_create` |
+| `nara_bid_backfill_sync` | `DAG:<id>` / `can_read`, `can_edit`; `DAG Run:<id>` / `can_read`, `can_create` |
+
+이 8개 권한은 FAB 3.6.1의 DagRun POST/범위 GET 검사에 필요하다.
+`DAG can_edit`는 **동일 DAG의 pause/unpause도 허용**하며 범위 DAG의 읽기 권한은 해당 DAG/run
+읽기·목록에도 적용된다. 특정 두 API 경로만 허용하는 역할이라고 해석하지 않는다.
+역할 준비 도구는 pause/unpause, DagRun 생성, admission 개방을 실행하지 않는다.
+실제 수집 활성화에는 별도 운영 승인이 필요하다.
+
+#### 검토본 설치와 실행
+
+1. 운영자는 승인된 commit의 두 파일 `ops/prepare_backend_airflow_auth.py`,
+   `ops/airflow_runtime/backend_auth.py`를 별도 root 소유 snapshot에서 검토하고 checksum을 기록한다.
+   고정 목적지 `/opt/mate/ops/prepare_backend_airflow_auth.py`(root:root, 0755),
+   `/opt/mate/ops/airflow_runtime/backend_auth.py`(root:root, 0644)에 설치한다.
+   기존 파일이 다르면 별도 업그레이드 검토 없이 덮어쓰지 않는다.
+   모든 조상은 root 소유이며 group/other 쓰기·symlink를 금지한다.
+   runner sudoers나 Docker 권한은 추가하지 않고 기존 installer/entrypoint도 변경하지 않는다.
+2. root의 보호된 입력 경로에서 비밀번호 하나를 준비한다. 32~1024바이트의 출력 가능한 ASCII이며
+   공백도 비밀번호 일부로 보존한다. 마지막 LF 하나만 입력 프레이밍으로 허용한다.
+   argv, 환경변수, shell history, 로그, 티켓에 값을 넣지 않는다.
+   아래 명령의 FD 3은 승인된 비밀 저장소가 **미리 제공한 입력 스트림**을 뜻한다.
+   일반 terminal 입력과 비밀번호 인자는 받지 않는다. 체크/적용마다 같은 값을 새 스트림으로 제공한다.
+
+   ```bash
+   /usr/bin/python3 -I /opt/mate/ops/prepare_backend_airflow_auth.py --check <&3
+   /usr/bin/python3 -I /opt/mate/ops/prepare_backend_airflow_auth.py --apply <&3
+   ```
+
+3. 도구는 `/var/lib/mate-pipelines/deployment.lock`을 nonblocking으로 획득한다.
+   점유 중이면 현재 배포가 끝난 후 다시 시도하며 lock inode/프로세스를 제거하지 않는다.
+   `deployment.json`의 `phase=ready`, `admission_closed=true`와 네 고정 Compose 컨테이너,
+   승인 repository digest 및 실제 Linux amd64 image ID를 확인한다.
+   API 컨테이너의 고정 Python으로 검토된 관리 코드만 실행하며 경로·명령·이미지 인자는 받지 않는다.
+   Docker 환경/secret을 조회하지 않으며 자식 stdout/stderr도 그대로 출력하지 않는다.
+4. 실제 패키지 버전이 Airflow 3.2.1/FAB 3.6.1인지, 필수 DAG가 존재하고 모든 DAG가 paused인지,
+   metadata가 idle이고 admission trigger 두 개가 closed인지 확인한다.
+   FAB schema 생성/전역 역할 동기화는 비활성화한다. `--check`(인자 생략도 동일)는
+   계정을 생성하지 않고 기존 해시를 비교한다. `--apply`만 없는 역할/계정을 생성한다.
+   기존 사용자의 추가 역할·속성·암호 불일치, 역할의 누락/추가 권한, 다른 사용자가 공유하는 역할은 거절한다.
+
+고정 결과 `missing`/`refused`는 종료 코드 1, `created`/`verified`는 0이다.
+`verified`는 계정·권한·저장된 비밀번호 일치이며 실제 HTTP 토큰 발급 증거와는 구분한다.
+비밀번호 재설정이나 기존 역할의 자동 수정 옵션은 없다.
+
+#### 실패 경계와 SSM 게시 순서
+
+`backend-auth.json`에는 image/container ID, operation ID, 비밀 없는 단계와 원래의
+`deployment.json` 전체(`deployment_before`, backup/admission 정보 포함)를 보존한다.
+자식 실행 전에 이 복구 기록을 먼저 fsync하고, `deployment.json`에도 동일 operation ID와
+`phase=backend-auth-preparing`을 원자적으로 기록·fsync한다. 이는 배포와의 동시 실행을 막는
+상태이며 서비스나 실제 admission을 변경하지 않는다. 기존 배포 도구는 `ready` 외 phase를
+컨테이너 조회/pull 전에 거절하므로, host가 종료되어 flock이 풀려도 새 배포는 시작할 수 없다.
+
+attached `docker exec`가 자식 종료와 함께 정상 반환하고, 허용된 결과와 원래 컨테이너 ID,
+이미지 및 준비 중 배포 기록의 전체 일치를 확인한 경우에만 완료 checkpoint 후 원래 배포 기록을
+마지막으로 복원한다. `created`/`verified` 외에 변경 없이 끝난 `missing`/`refused`도 이 경로를
+따르므로 기본 `--check`의 계정 누락 후 `--apply`가 가능하다. 이 경우에도 계정 준비가 실패한
+상태를 성공으로 보고하지는 않는다. `incomplete`, timeout, 비정상 종료, 잘못된 응답,
+checkpoint 실패 또는 배포 기록/컨테이너 변경에는 자동 복원하지 않는다.
+
+`started`는 자식 실행 결과가 불명확한 상태이고 `incomplete`는 FAB의 단계별 commit 중 실패했을
+가능성이 있는 상태다. Docker client timeout은 컨테이너 안의 관리 프로세스 종료를 보장하지 않는다.
+auth checkpoint가 `complete`여도 원래 배포 기록 복원 전에 host가 종료될 수 있으므로 두 파일을
+함께 확인한다. 자식 실행 전 기록된 non-ready phase는 auth 재실행과 배포를 계속 차단한다.
+첫 auth journal 기록과 배포 phase 기록 사이에 중단되었다면 자식은 아직 시작하지 않은 상태이며,
+auth 재실행은 차단하지만 원래 ready 배포 상태는 보존된다.
+
+수동 복구는 root 운영자가 **동일 deployment lock을 획득한 상태에서** 수행한다. 원문 로그·환경·비밀을
+출력하지 않고 정확한 관리 프로세스의 종료와 계정/권한, 원래 컨테이너/이미지, paused/idle/closed를
+확인한다. 현재 배포 기록이 복구 기록의 원본에 해당 operation의 준비 phase/ID만 추가한 상태인지
+대조한다. 다르면 오래된 기록으로 덮어쓰지 않는다. 검증 증거와 두 checkpoint를 별도 보존한 후에만
+`deployment_before` 전체를 원자적으로 복원하고 auth checkpoint를 보관·정리하여 새 입력 스트림으로
+`--check`한다. 단순히 `phase=ready`를 설정하거나 lock을 삭제하는 방식으로 복구하지 않는다.
+부분 역할이나 다른 계정 상태는 명시적인 복구 계획으로 해결한다. 도구로 덮어쓰기·재설정하지 않는다.
+
+운영 적용 순서는 **계정 준비 → HTTP 인증/권한 확인 → SSM 게시 → Backend 배포**다.
+인증 확인은 승인된 로컬 클라이언트에서 `/auth/token`의 201 응답과 실제 권한 판정/허용된 읽기만
+검증하고 password/JWT/응답 본문은 출력·보관하지 않는다. admission closed 상태에서 DagRun 생성
+성공이나 실제 수집 성공을 주장하지 않는다. 실패한 단계 이후의 SSM 게시/Backend 배포는 진행하지 않는다.
+
+기존 generic Backend SSM 모델을 그대로 사용한다.
+
+| `/mate/prod/backend/` 아래 이름 | 저장 형식·입력 |
+| --- | --- |
+| `mate.api.airflow.base-url` | String, `backend:plainParameters`; 현재 로컬 전달 구성 `http://127.0.0.1:18082` |
+| `mate.api.airflow.username` | String, `backend:plainParameters`; 준비된 전용 계정 |
+| `mate.api.airflow.password` | SecureString; `backend:secretParameterVersions`의 양의 정수 변경 번호와 동명의 Pulumi secret |
+
+비밀번호는 계정 준비에 사용한 동일 값을 승인된 보호 입력으로 Pulumi secret에 넣는다.
+기존 컴포넌트의 `value_wo`/`value_wo_version`을 사용하고 일반 `value`로 바꾸지 않는다.
+값을 확인하려고 SSM 복호화 조회를 화면/로그로 출력하지 않는다. 계획에서 이 세 설정의 변경만
+검토하고 별도 운영 승인을 거쳐 게시한다. 이 도구는 AWS/Pulumi를 실행하지 않는다.
+SSM 게시에 실패해도 새 FAB 계정은 자동 삭제되지 않으며, SSM 준비 완료로 보고하지 않는다.
+
+비밀번호 교체는 별도 승인된 유지보수 절차다. 현재 계정·역할 확인, 새 비밀 준비,
+명시적 FAB 암호 교체, 인증 확인, SSM secret과 변경 번호 갱신, Backend 재배포/재시작을 조율한다.
+Spring은 기동 시 SSM을 읽으므로 hot reload를 가정하지 않는다. 이 도구의 `--apply` 재실행은
+암호 교체 수단이 아니다. 발급된 JWT의 즉시 폐기를 암호 변경만으로 보장하지 않는다.
+코드 revert도 이미 준비한 FAB/SSM 상태를 되돌리지 않는다. 기존 고정-token Backend 이미지로
+돌아가는 것을 정상 운영 rollback으로 약속하지 않고, 동일 인증 계약의 수정 이미지로 복구한다.
+
+FAB 계약 근거:
+[3.6.1 DAG 권한 검사](https://github.com/apache/airflow/blob/providers-fab/3.6.1/providers/fab/src/airflow/providers/fab/auth_manager/fab_auth_manager.py),
+[3.6.1 security manager](https://github.com/apache/airflow/blob/providers-fab/3.6.1/providers/fab/src/airflow/providers/fab/auth_manager/security_manager/override.py),
+[3.2.1 DagRun API 의존 권한](https://github.com/apache/airflow/blob/3.2.1/airflow-core/src/airflow/api_fastapi/core_api/routes/public/dag_run.py).
+
+MAT-253 focused 검증:
+
+```bash
+.venv/bin/pytest -q tests/test_backend_airflow_auth.py tests/test_backend_parameters.py
+MATE_PIPELINES_PG_QC=1 .venv/bin/pytest -q tests/test_backend_airflow_auth.py -k real_airflow
+```
+
+두 번째 명령은 아래와 동일한 로컬 캐시 이미지를 UUID별 임시 컨테이너와 `network=none`
+PostgreSQL namespace에서 사용한다. 업무 DB·기존 컨테이너·host volume을 사용하지 않는다.
+이 검증은 실제 FAB 역할의 8개 권한 각각의 필요성, 지정 DAG 밖 거절, 같은 DAG의 pause/unpause
+권한 부수효과, 재실행/암호 불일치/역할 drift 거절 및 paused·admission closed 보존을 확인한다.
+Mac Linux arm64 fixture의 성공과 실제 VM Linux amd64 배포·운영 연결 검증은 별개다.
+
+### 기존 배포 검증
+
 ```bash
 .venv/bin/pytest -q tests/test_deploy_pipelines.py tests/test_pipelines_runner.py tests/test_pipelines_compose.py
 MATE_PIPELINES_PG_QC=1 .venv/bin/pytest -q tests/test_deploy_pipelines.py -k 'postgres or real_airflow'
