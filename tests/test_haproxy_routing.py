@@ -28,6 +28,7 @@ OPERATIONS = (
 # bid_notice_enrichment,bid_result,purchase_item,license_limit}의 실제 호출 계약.
 # HAProxy 설정에서 테스트 사례를 생성하지 않아 허용 경로 누락도 탐지한다.
 GET_PATHS = [
+    "industry-master/sync-runs/17",
     "bid-notices/license-limit-collection-targets",
     "base-amount-collection-requests/pending",
     *(f"collection-runs/17/operations/{operation}/readiness" for operation in OPERATIONS),
@@ -37,6 +38,8 @@ GET_PATHS = [
     "range-collection/attempts/23/notices",
 ]
 POST_PATHS = [
+    "industry-master/sync-runs",
+    "industry-master/sync-runs/17/completion",
     "source-payloads",
     "bid-notice-license-limits/source-payloads/ingest",
     "bid-notice-participation-regions/source-payloads",
@@ -369,6 +372,37 @@ def test_other_internal_and_management_routes_stay_blocked(haproxy):
 
 def test_test_frontend_keeps_collection_blocked_even_with_service_token(haproxy):
     requests = [request(method, path, port=18081) for method, path in COLLECTION_REQUESTS]
+    for sent, received in zip(requests, haproxy.send(requests), strict=True):
+        assert received["status"] == 404, sent["path"]
+        assert received["backend"] is None, sent["path"]
+
+
+def test_sync_runs_allow_only_three_canonical_method_paths(haproxy):
+    paths = [
+        f"{PREFIX}/industry-master/sync-runs/{identifier}{suffix}"
+        for identifier in ("0", "-1", "01", "+1", "1.0", "abc", "%31", "1%2f2")
+        for suffix in ("", "/completion")
+    ]
+    canonical = f"{PREFIX}/industry-master/sync-runs/17"
+    paths.extend(
+        [
+            "/." + canonical,
+            "/x/.." + canonical,
+            "/%2e" + canonical,
+            "/x/%2e%2e" + canonical,
+            canonical.replace("industry-master", "industry%2dmaster"),
+            canonical.replace("industry-master", "industry%252dmaster"),
+            canonical + "/complete",
+            canonical + "/completion/extra",
+            canonical.replace("sync-runs", "sync-runs-extra"),
+        ]
+    )
+    requests = [
+        request(method, path, port=port)
+        for port in (18080, 18081)
+        for method in ("GET", "POST")
+        for path in paths
+    ]
     for sent, received in zip(requests, haproxy.send(requests), strict=True):
         assert received["status"] == 404, sent["path"]
         assert received["backend"] is None, sent["path"]

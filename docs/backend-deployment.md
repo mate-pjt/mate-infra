@@ -220,6 +220,90 @@ docker pull haproxy:3.2-alpine@sha256:6343ce34a132a5dceaa24767d739df2bd519f8f7c1
 MATE_DOCKER_TESTS=1 .venv/bin/pytest -q tests/test_haproxy_routing.py tests/test_docker_integration.py -k 'not postgres'
 ```
 
+### 업종 sync-run 경로와 proxy-only 적용 (MAT-237)
+
+이 변경은 prod에 POST `/internal/v1/nara/industry-master/sync-runs`,
+GET `/internal/v1/nara/industry-master/sync-runs/{id}`,
+POST `/internal/v1/nara/industry-master/sync-runs/{id}/completion`만 추가한다.
+`{id}`는 `[1-9][0-9]*`이며 test에서는 모두 차단한다. 허용 경로는 원문 그대로 비교하고,
+차단 판정에서만 두 번 URL decode한 업종 sync-run 경로도 검사한다. 이 거절 규칙은
+정확한 세 허용 경로를 제외한 `/industry-master/…sync-runs` 계열에 적용된다.
+다른 내부 경로의 기존 비정규 URI 공백 전체를 해결한 변경은 아니다.
+Authorization 전달, Backend의 필수 token 검사, Compose 이미지·권한·포트와 route map은 유지한다.
+MAT-264의 보류된 배포 엔진·migration·admission helper는 필요하지 않다.
+
+설정은 단일 파일 bind mount이고 기존 installer는 `os.replace`로 파일을 교체한다.
+호스트 파일만 교체하면 실행 중 컨테이너가 이전 파일을 계속 볼 수 있다. 새 설정의 parser 검사와
+컨테이너 재생성 후 내용 확인을 구분한다. **단일 proxy 재생성은 연결 중단을 일으킬 수 있다.**
+고정 HAProxy 이미지의 StopSignal은 `SIGUSR1`이고 Compose의 `stop_grace_period`는 20분이다.
+종료 중에는 신규 연결을 받지 않고 기존 연결 종료를 기다리므로, prod/test의 중단이
+**20분에 새 proxy 기동 시간을 더한 길이까지 이어질 수 있다.** 기동·복구 실패 시에는 더 길어질 수
+있으므로 이를 전체 중단의 상한이나 짧은 중단으로 보장하지 않는다.
+기존 map 전환의 진행 요청 보존 테스트를 proxy 재생성의 무중단 근거로 사용하지 않는다.
+
+총괄의 운영 적용 단계에서 아래 순서를 따른다. 이 문서 작성·로컬 검사 자체는 VM 적용이 아니다.
+
+1. 검토된 commit의 `haproxy.cfg`만 root 관리 경로에 준비하고 전달 전후 SHA-256을 대조한다.
+   기존 대상과 부모가 root 소유·비특권 쓰기 불가·symlink/hard link가 아닌지 확인한다.
+   전체 `install.py --update`로 다른 배포 파일을 함께 교체하지 않는다.
+2. 기존 `/opt/mate/state/deploy.lock`의 같은 inode에 배포와 동일한 배타 잠금을 잡고,
+   적용 또는 복구 확인이 끝날 때까지 유지한다. 사용 중이면 기다리며 파일/owner를 삭제하지 않는다.
+   설치된 proxy Compose가 검토본과 같고 프로젝트가 `mate-edge`인지 확인한다.
+   현재 설정과 `/opt/mate/proxy/maps/routes.map`을 root 전용 위치에 보존한다.
+   관리자 소켓 `/opt/mate/proxy/run/admin.sock`의
+   `show map /usr/local/etc/haproxy/maps/routes.map`과 디스크 map의 prod/test 선택이 같아야 한다.
+   불일치나 진행 중 복구가 있으면 적용하지 않는다. 저장소 기본 map으로 덮어쓰지 않는다.
+   prod/test의 실제 frontend/backend 연결 수와 장기 연결 현황, 기존 재생성 작업의 종료 여부,
+   운영에서 허용한 중단 시간을 확인한다. 진행 중 재생성이나 장기 연결이 있거나 허용 중단 시간이
+   불명확하면 적용을 보류한다. 강제 종료나 `stop_grace_period` 축소로 우회하지 않는다.
+3. 새 설정을 임시 컨테이너에 읽기 전용 mount하고, 현재 map 디렉터리도
+   `/usr/local/etc/haproxy/maps`에 읽기 전용 mount한다. 기존 고정 HAProxy 이미지와
+   `--pull=never --network=none`으로 `haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg`를
+   실행해 parser 성공을 확인한다. 실행 중 proxy 안에서 이전 mount만 검사한 결과로 대신하지 않는다.
+4. 검토한 새 설정만 `/opt/mate/ops/haproxy/haproxy.cfg`에 root:root 0644로 원자 교체한다.
+   Backend·tunnel·Pipelines와 map은 유지한 채, 잠금을 가진 동일 작업 세션에서 proxy만 재생성한다.
+
+   ```bash
+   sudo docker compose --env-file /dev/null --project-directory /opt/mate \
+     -p mate-edge -f /opt/mate/ops/compose/proxy.yaml \
+     up -d --no-deps --force-recreate --pull never proxy
+   ```
+
+5. `mate-proxy`가 실행 중이고 컨테이너 내부 설정의 SHA-256이 설치 파일과 일치하는지 확인한다.
+   실제 요청으로 새 규칙 적용을 확인하고, 디스크/관리자 소켓의 map이 보존값과 같은지 대조한다.
+   공개 사용자 API 및 기존 수집 경로 회귀도 확인한다. 아래 검증이 끝나기 전 Pipelines의
+   후속 배포·자동 수집이 성공했다고 보고하지 않는다.
+6. timeout이나 SSH 접속 단절은 재생성 실패·종료를 뜻하지 않는다. 기존 명령과 Docker 재생성
+   작업이 끝났는지, 이전/새 컨테이너의 상태와 실제 적용 설정은 무엇인지 먼저 확인한다.
+   잠금이 풀렸다는 사실만으로 종료를 판단하지 않는다. 작업 종료와 컨테이너 상태 확인 전에는
+   설정 재교체·재시도·복구 재생성을 하지 않는다. 진행 중 작업을 강제 종료하지 않는다.
+   기존 작업 종료를 확인한 뒤 기동·내용·요청 검증 실패가 확정된 경우에만, 배타 잠금을
+   유지하거나 안전하게 다시 확보하고 map을 대조한다. 백업한 설정을 parser로 검사하고
+   설정 파일만 복원한 뒤 같은 proxy-only 명령으로 재생성한다. 이전 내용·map·공개 API 복구를
+   확인한다. 복구에서도 실패하면 현재 상태를 보존하고 총괄에게 보고한다. Backend 재배포나
+   DB 복원으로 우회하지 않는다. 복구된 이전 설정에서는 신규 세 경로가 다시 차단된다.
+
+검증은 다음 범위로 나눈다.
+
+- 로컬: 위 `MATE_DOCKER_TESTS=1` 명령으로 고정 HAProxy parser, 합성 Bearer 전달/200·401,
+  신규 세 경로의 잘못된 메서드·ID·suffix·encoding·dot segment 차단, test 404,
+  기존 경로와 map 전환·진행 요청 보존을 검사한다. skip은 실행 통과가 아니다.
+- VM 연결: 서비스 token 없이 정확한 GET/POST 경로가 Backend 인증 거절 401에 도달하는지
+  localhost prod와 공개 HTTPS에서 각각 확인한다. query/본문·응답 내용을 확인하되 token은
+  명령·로그에 넣지 않는다. 잘못된 메서드/경로, test 내부 경로와 Actuator는 404를 확인한다.
+- 실제 인증·업무: 401은 프록시 통과의 근거일 뿐 DB나 수집 성공이 아니다. 정상 token의 읽기와
+  생성·완료·자동 수집은 총괄의 승인된 Pipelines 작업으로 확인한다. 실제 데이터에 영향을 주는
+  정상 token POST를 단순 연결 probe로 호출하지 않는다.
+
+2026-10-12 KST 구현 담당 focused 결과: 관련 설정·배포 회귀 75 PASS, 실제 HAProxy 10 PASS,
+PostgreSQL 1개 명시 제외, 실패·skip 0. 고정 이미지의 Linux arm64 합성 검사이며
+VM amd64 적용, 실제 Spring 인증·DB·수집 검증은 포함하지 않는다.
+총괄이 전달한 독립 테스트도 75+10 PASS이며, 추가 matrix 508건은 예상 결과와 일치했다.
+CONNECT 6건은 400 차단·Backend 미도달로 별도 판정했다. 독립 리뷰의 제품 코드 finding은 없고,
+중단 시간·중복 재생성 위험에 대한 P2 문서 finding 1건은 위 절차에 반영했고,
+독립 리뷰어의 재확인에서 해소·잔여 finding 0건을 확인했다. 실제 운영 적용은 별도 단계다.
+[명령·작업 범위와 인계 기록](plans/mat-237-industry-sync-proxy.md)을 참조한다.
+
 ### VM 상태 조회
 
 VM에서 실행한다. green/blue 중 실제 활성 슬롯을 확인해서 조회한다.
