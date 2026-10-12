@@ -74,6 +74,7 @@ HAProxy prod만 아래 호출을 허용하며 Backend의 필수 token 검사는 
 test 경로 허용을 추가하지 않는다. 경로 기준은 `mate-pipelines`의 `0f8bb06`에 있는
 `components/mate_pipelines/{nara,backend,backfill,base_amount,bid_notice_enrichment,bid_result,purchase_item,license_limit}`
 호출 코드다. 신규 호출은 이 목록과 HAProxy 회귀 검증을 함께 갱신해야 한다.
+MAT-237 운영 연결 변경은 아래 업종 sync-run 생성·조회·완료의 세 경로만 추가한다.
 
 모든 경로의 공통 prefix는 `/internal/v1/nara/`다. `{id}`는 양의 십진수이고,
 `{operation}`은 `BID_NOTICE_LIST`, `LICENSE_LIMIT`, `PARTICIPATION_REGION`, `BASE_AMOUNT`,
@@ -83,6 +84,9 @@ test 경로 허용을 추가하지 않는다. 경로 기준은 `mate-pipelines`�
 | --- | --- | --- |
 | POST | `source-payloads`, `bid-notice-license-limits/source-payloads/ingest`, `bid-notice-participation-regions/source-payloads`, `bid-notice-base-amounts/source-payloads`, `bid-notice-purchase-items/source-payloads`, `bid-result-source-payloads`, `industry-master/source-payloads/ingest` | 원문 수락 |
 | POST | `collection-runs`, `base-amount-recheck-runs`, `bid-result-recheck-runs` | 수집 실행 생성 |
+| POST | `industry-master/sync-runs` | 업종 동기화 실행 생성 |
+| GET | `industry-master/sync-runs/{id}` | 업종 동기화 실행 조회 |
+| POST | `industry-master/sync-runs/{id}/completion` | 업종 동기화 실행 완료 |
 | GET | `collection-runs/{id}/operations/{operation}/readiness` | 처리 상태 조회 |
 | POST | `collection-runs/{id}/operations/{operation}/{complete\|failure}` | 단계 종료 보고 |
 | POST | `collection-runs/{id}/operations/PURCHASE_ITEM/targets`, `collection-runs/{id}/operations/BID_RESULT/detail-targets` | 상세 대상 확정 |
@@ -97,6 +101,8 @@ test 경로 허용을 추가하지 않는다. 경로 기준은 `mate-pipelines`�
 
 정규 경로 기준으로 같은 나라장터 prefix의 A값 정의 승인·거절 등 관리 기능은 허용하지 않는다. URI를 허용 경로로
 정규화하거나 대소문자를 무시하지 않으며, query와 JSON 본문은 기존 Backend 계약대로 전달한다.
+업종 sync-run의 `{id}`는 `[1-9][0-9]*`만 허용한다. prod에서 위 메서드·경로 조합 외의
+변형은 차단하며 test에서는 세 경로 모두 계속 404다. 인증 header를 프록시가 생성하거나 바꾸지 않는다.
 합성 인증과 실제 Spring MVC 인증 검사, prefix 앞 dot-segment의 기존 차단 공백은
 [검증 근거와 한계](backend-deployment.md#운영-수집-api-경계-mat-251)에 구분해 기록한다.
 로컬 프록시 검증은 실제 운영 연결·수집 완료를 의미하지 않는다.
