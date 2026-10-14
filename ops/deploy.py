@@ -8,12 +8,14 @@
 import argparse
 import csv
 import fcntl
+import importlib.util
 import io
 import json
 import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,6 +27,29 @@ ROOT = Path("/opt/mate")
 MAP_FILE = "/usr/local/etc/haproxy/maps/routes.map"
 REPOSITORY = "ghcr.io/mate-pjt/mate-backend"
 DOCKER = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
+
+
+def root_path(path: Path, *, directory=False, private=False) -> None:
+    for current in (*reversed(path.parents), path):
+        info = current.lstat()
+        expected = stat.S_ISDIR if current != path or directory else stat.S_ISREG
+        if not expected(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError("Unsafe root-owned deployment path.")
+        if current == path and not directory and info.st_nlink != 1:
+            raise RuntimeError("Hard-linked deployment file refused.")
+        if current == path and private and info.st_mode & 0o077:
+            raise RuntimeError("Private deployment state is readable by other users.")
+
+
+def load_sibling(root: Path, name: str):
+    if name not in {"backend_maintenance.py", "deploy_pipelines.py"}:
+        raise RuntimeError("Unknown deployment dependency.")
+    path = root / "ops" / name
+    root_path(path)
+    spec = importlib.util.spec_from_file_location("mate_" + path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def validate_image(image: str) -> str:
@@ -54,9 +79,9 @@ def atomic_write(path: Path, content: str) -> None:
             os.unlink(temporary)
 
 
-def proxy_command(command: str, root: Path = ROOT) -> str:
+def proxy_command(command: str, root: Path = ROOT, timeout: float = 5) -> str:
     with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(5)
+        connection.settimeout(timeout)
         connection.connect(str(root / "proxy/run/admin.sock"))
         connection.sendall((command + "\n").encode())
         connection.shutdown(socket.SHUT_WR)
@@ -101,9 +126,11 @@ def backend_up(stats: str, backend: str) -> bool:
     )
 
 
-def health_ready(port: int) -> bool:
+def health_ready(port: int, timeout: float = 3) -> bool:
     try:
-        with urlopen(f"http://127.0.0.1:{port}/actuator/health/readiness", timeout=3) as response:
+        with urlopen(
+            f"http://127.0.0.1:{port}/actuator/health/readiness", timeout=timeout
+        ) as response:
             return response.status == 200 and json.load(response).get("status") == "UP"
     except (OSError, ValueError):
         return False
@@ -136,7 +163,7 @@ class Deployment:
             capture_output=True,
             text=True,
             env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/root"},
-            timeout=900,
+            timeout=getattr(self, "command_timeout", lambda value: value)(900),
         )
 
     def container(self, slot: str) -> str:
@@ -158,10 +185,15 @@ class Deployment:
             raise RuntimeError("Cannot inspect backend container; Docker may be unavailable.")
         return result.stdout.strip() == "true"
 
-    def routes(self) -> dict[str, str]:
-        return parse_routes(proxy_command(f"show map {MAP_FILE}", self.root))
+    def proxy(self, command: str) -> str:
+        if hasattr(self, "command_timeout"):
+            return proxy_command(command, self.root, self.command_timeout(5))
+        return proxy_command(command, self.root)
 
-    def switch(self, slot: str) -> None:
+    def routes(self) -> dict[str, str]:
+        return parse_routes(self.proxy(f"show map {MAP_FILE}"))
+
+    def switch(self, slot: str, *, recover: bool = True) -> None:
         """라우팅 한 항목을 전환하고 디스크 map도 보존한다. 호출자는 전역 lock 보유."""
         routes = self.routes()
         path = self.root / "proxy/maps/routes.map"
@@ -172,7 +204,7 @@ class Deployment:
             )
         updated = f"{self.environment}_{slot}"
         try:
-            reply = proxy_command(f"set map {MAP_FILE} {self.environment} {updated}", self.root)
+            reply = self.proxy(f"set map {MAP_FILE} {self.environment} {updated}")
             if reply.strip():
                 raise RuntimeError("HAProxy refused the route switch.")
             if self.routes()[self.environment] != updated:
@@ -183,6 +215,10 @@ class Deployment:
                 "".join(f"{key} {value}\n" for key, value in sorted(routes.items())),
             )
         except Exception as failure:
+            if not recover:
+                raise RuntimeError(
+                    "Maintenance route outcome unknown; no automatic route recovery."
+                ) from failure
             # replace 이후 fsync 오류도 가능하므로 메모리만 되돌리면 안 된다.
             recovery_error = None
             try:
@@ -191,9 +227,8 @@ class Deployment:
                 recovery_error = error
             try:
                 persisted = parse_routes(path.read_text())
-                reply = proxy_command(
-                    f"set map {MAP_FILE} {self.environment} {persisted[self.environment]}",
-                    self.root,
+                reply = self.proxy(
+                    f"set map {MAP_FILE} {self.environment} {persisted[self.environment]}"
                 )
                 if reply.strip() or self.routes() != persisted:
                     raise RuntimeError("HAProxy recovery verification failed.")
@@ -210,7 +245,21 @@ class Deployment:
                 ) from recovery_error
             raise failure
 
-    def start(self, slot: str, image: str) -> None:
+    def start(self, slot: str, image: str, *, prepared: bool = False) -> None:
+        self.compose(
+            slot,
+            image,
+            "up",
+            "--detach",
+            "--no-deps",
+            "--force-recreate",
+            "--pull",
+            "never" if prepared else "always",
+            "backend",
+            timeout=180 if prepared else 900,
+        )
+
+    def compose(self, slot: str, image: str, *arguments: str, timeout: int = 30):
         env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "HOME": "/root",
@@ -229,26 +278,24 @@ class Deployment:
             if self.environment == "test"
             else []
         )
-        subprocess.run(
+        return subprocess.run(
             [
                 *DOCKER,
                 "compose",
                 "--project-name",
                 self.container(slot),
+                "--project-directory",
+                str(self.root / "ops"),
+                "--env-file",
+                "/dev/null",
                 "--file",
                 str(self.root / "ops/compose/backend.yaml"),
                 *test_files,
-                "up",
-                "--detach",
-                "--no-deps",
-                "--force-recreate",
-                "--pull",
-                "always",
-                "backend",
+                *arguments,
             ],
             check=True,
             env=env,
-            timeout=900,
+            timeout=getattr(self, "command_timeout", lambda value: value)(timeout),
             capture_output=True,
             text=True,
         )
@@ -275,6 +322,25 @@ class Deployment:
         drain_seconds: int = 300,
         shutdown_seconds: int = 900,
     ) -> str:
+        if self.environment == "prod":
+            maintenance = load_sibling(self.root, "backend_maintenance.py")
+            return maintenance.Production(self, sys.modules[__name__]).run(image)
+        return self.rolling_deploy(
+            image,
+            health_seconds=health_seconds,
+            drain_seconds=drain_seconds,
+            shutdown_seconds=shutdown_seconds,
+        )
+
+    def rolling_deploy(
+        self,
+        image: str,
+        *,
+        health_seconds: int = 180,
+        drain_seconds: int = 300,
+        shutdown_seconds: int = 900,
+        prepared: bool = False,
+    ) -> str:
         validate_image(image)
         # 31GiB가 남은 현재 VM에서 무한 이미지 적재를 하지 않도록 여유를 확인한다.
         if shutil.disk_usage(self.root).free < 10 * 1024**3:
@@ -287,7 +353,10 @@ class Deployment:
             raise RuntimeError(
                 "Inactive slot is still running. Finish its drain before another deployment."
             )
-        self.start(new, image)
+        if prepared:
+            self.start(new, image, prepared=True)
+        else:
+            self.start(new, image)
         port = self.port_base + (new == "green")
         consecutive = 0
 
@@ -339,20 +408,31 @@ def main() -> None:
     if args.finish_drain == bool(args.image):
         parser.error("Supply an image digest OR --finish-drain.")
     # test/prod 모두 map 파일을 공유하므로 전체 배포를 직렬화한다.
-    with (ROOT / "state/deploy.lock").open("a") as lock:
+    lock_path = ROOT / "state/deploy.lock"
+    root_path(lock_path, private=True)
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "r+") as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("Another deployment is running.") from None
+        installation = ROOT / "state/ops-installation.json"
+        if installation.exists() or installation.is_symlink():
+            root_path(installation, private=True)
+            if json.loads(installation.read_text()).get("phase") != "complete":
+                raise RuntimeError("Deployment tool installation is incomplete.")
         deploy = Deployment(args.environment)
         if args.finish_drain:
+            if args.environment == "prod":
+                maintenance = load_sibling(ROOT, "backend_maintenance.py")
+                maintenance.Journal(ROOT, sys.modules[__name__]).refuse_incomplete()
             active = deploy.routes()[args.environment].rsplit("_", 1)[1]
             inactive = "green" if active == "blue" else "blue"
             result = "DEPLOYED" if deploy.retire(inactive, 300, 900) else "DRAIN_PENDING"
         else:
             result = deploy.deploy(args.image)
         print(result)
-        if result == "DRAIN_PENDING":
+        if result in {"DRAIN_PENDING", "DEFERRED_BUSY"}:
             raise SystemExit(2)
 
 
@@ -362,4 +442,10 @@ if __name__ == "__main__":
     except subprocess.CalledProcessError:
         # compose 출력에는 설정값이 포함될 수 있어 그대로 노출하지 않는다.
         print("Docker command failed; inspect protected VM logs.", file=sys.stderr)
+        raise SystemExit(1) from None
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        print(
+            "Deployment refused or incomplete; inspect root-owned state. Details suppressed.",
+            file=sys.stderr,
+        )
         raise SystemExit(1) from None

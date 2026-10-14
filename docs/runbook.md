@@ -63,3 +63,25 @@ VM의 SSH 키 인증과 관리자 권한은 별도로 확인하며 runner 자동
 VPN 중단 승인을 받은 뒤에만 적용한다. 새 EC2의 부팅·패키지 설치·SSM 키 조회 실패로 중단이
 길어질 수 있으며, SSH 규칙만 갱신하려고 전체 user data를 기존 서버에서 수동 재실행하지 않는다.
 preview는 실제 규칙이나 서버를 변경하지 않으며, 적용 후 VPN 재연결과 SSH 접속을 별도 검증한다.
+
+## MAT-269 maintenance 작업본 인수 제한
+
+새 maintenance 코드의 최초 설치·legacy epoch 채택·운영 전환은 아직 승인/검증되지 않았다.
+보완 전 unpaused/due DAG와 full gate가 scheduler exit 1을 일으켰으며, 이 실패 기록은 보존한다.
+사용자 승인으로 scheduler 하나의 정상 종료 receipt와 같은 ID 재기동·새 heartbeat 검증을 추가했다.
+shipping 실이미지의 기능 경로와 Backend JVM/init·probe, HAProxy 격리 검증은 통과했다.
+amd64 이미지의 arm64 실행 및 2-worker fixture라는 한계와 독립 TEST·REVIEW 결과는 계획서 §18–20에 기록했다.
+최종 Backend JAR의 후속 검증도 통과했지만 최초 설치·epoch 채택·운영 전환 승인과 실제 환경 확인을 대신하지 않는다.
+
+향후 승인된 버전에서도 incomplete `prod-maintenance.json`, `prod-release.json` 또는
+`ops-installation.json`과 Pipelines non-ready 기록이 있으면 자동 재실행하지 않는다.
+정확한 operation, 남은 probe/old/candidate 컨테이너 ID, 실제 gate identity, route와 epoch
+floor, scheduler의 원래/현재 restart 정책과 StartedAt/RestartCount, 정상 종료 receipt를 읽고
+구체적인 forward fix를 별도 검토한다. `restoring-admission`은 이미 open일 수
+있으므로 다시 close/stop/old rollback하지 않는다. secret/env/업무 payload나 전체 로그를
+인수 기록에 복사하지 않고 필요한 상태 marker만 남긴다.
+
+`scheduler-term-intent` 이후에도 exit 1/137·OOM·실행 변경·미확정 결과는 정상 종료가 아니다.
+`scheduler-start-intent` 이후에는 수집이 재개됐을 수 있다. scheduler나 old Backend를 자동으로
+다시 시작하거나 gate를 다시 닫지 않는다. `scheduler-restart-restored`도 ledger/Pipelines 기록과
+최종 journal이 모두 완료되기 전에는 운영 성공을 뜻하지 않는다.

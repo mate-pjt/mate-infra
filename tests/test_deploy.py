@@ -170,7 +170,7 @@ def deployment(tmp_path, monkeypatch):
 
 
 def test_deploy_only_switches_after_health_then_retires(deployment):
-    assert deployment.deploy(IMAGE) == "DEPLOYED"
+    assert deployment.rolling_deploy(IMAGE) == "DEPLOYED"
     assert deployment.calls == [("start", "green", IMAGE), ("switch", "green"), ("retire", "blue")]
     assert IMAGE in (deployment.root / "state/prod.json").read_text()
 
@@ -178,20 +178,20 @@ def test_deploy_only_switches_after_health_then_retires(deployment):
 def test_health_failure_keeps_old_route(deployment, monkeypatch):
     monkeypatch.setattr(module, "health_ready", lambda _: False)
     with pytest.raises(RuntimeError, match="readiness failed"):
-        deployment.deploy(IMAGE)
+        deployment.rolling_deploy(IMAGE)
     assert all(call[0] != "switch" for call in deployment.calls)
 
 
 def test_never_replaces_a_draining_slot(deployment):
     deployment.occupied = True
     with pytest.raises(RuntimeError, match="still running"):
-        deployment.deploy(IMAGE)
+        deployment.rolling_deploy(IMAGE)
     assert not deployment.calls
 
 
 def test_slow_shutdown_is_reported_without_kill(deployment):
     deployment.retire_ok = False
-    assert deployment.deploy(IMAGE) == "DRAIN_PENDING"
+    assert deployment.rolling_deploy(IMAGE) == "DRAIN_PENDING"
     assert ("switch", "green") in deployment.calls
 
 
@@ -263,6 +263,28 @@ def test_map_persistence_failure_rolls_back_disk_and_runtime(routing, monkeypatc
     assert parse_routes(path.read_text()) == state == {"prod": "prod_blue", "test": "test_blue"}
 
 
+@pytest.mark.parametrize("after_replace", [False, True])
+def test_maintenance_route_failure_never_switches_back_to_old(routing, monkeypatch, after_replace):
+    instance, path, state = routing
+    writes = []
+    original = module.atomic_write
+
+    def fail(target, content):
+        writes.append(content)
+        if after_replace:
+            original(target, content)
+        raise OSError("unknown durable map outcome")
+
+    monkeypatch.setattr(module, "atomic_write", fail)
+    with pytest.raises(RuntimeError, match="no automatic route recovery"):
+        instance.switch("green", recover=False)
+    assert len(writes) == 1
+    assert state == {"prod": "prod_green", "test": "test_blue"}
+    assert parse_routes(path.read_text())["prod"] == (
+        "prod_green" if after_replace else "prod_blue"
+    )
+
+
 @pytest.mark.parametrize("rollback_replaced", [False, True])
 def test_failed_disk_rollback_aligns_runtime_to_actual_disk(
     routing, monkeypatch, rollback_replaced
@@ -326,3 +348,20 @@ def test_atomic_file_is_private_and_replaced(tmp_path):
     atomic_write(path, "new")
     assert path.read_text() == "new"
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_test_deploy_never_loads_prod_policy_or_metadata(tmp_path, monkeypatch):
+    instance = Deployment("test", tmp_path)
+    monkeypatch.setattr(module, "load_sibling", lambda *a: pytest.fail("no prod dependency"))
+    monkeypatch.setattr(instance, "rolling_deploy", lambda *a, **k: "DEPLOYED")
+    assert instance.deploy(IMAGE) == "DEPLOYED"
+
+
+def test_prepared_start_never_pulls_and_is_bounded(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **k: calls.append((a, k)))
+    Deployment("prod", tmp_path).start("green", IMAGE, prepared=True)
+    arguments, options = calls[0]
+    assert arguments[0][arguments[0].index("--pull") + 1] == "never"
+    assert options["timeout"] == 180
+    assert "--env-file" in arguments[0] and "/dev/null" in arguments[0]

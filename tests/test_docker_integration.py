@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from ops.deploy import backend_sessions, parse_routes
+from ops.deploy import Deployment, backend_sessions, parse_routes
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(
@@ -136,6 +136,144 @@ def test_real_haproxy_switch_preserves_inflight_request(tmp_path):
             slow.wait(timeout=10)
         for container in (proxy, app):
             subprocess.run(["docker", "rm", "--force", container], capture_output=True, timeout=30)
+
+
+def test_maintenance_empty_slot_returns_503_then_new_backend_recovers(tmp_path):
+    """Actual HAProxy and independently stopped writers, in one network-none namespace."""
+    prefix = "mate269-http-" + uuid.uuid4().hex[:12]
+    names = [prefix + suffix for suffix in ("-net", "-old", "-test", "-proxy", "-new")]
+    namespace, old, test, proxy, new = names
+    python_image = (
+        "python:3.14-alpine@sha256:c6ead215bfd31f1e433d968853b7a769989117115b728874824e6c0a27cb96fc"
+    )
+    proxy_image = yaml.safe_load((ROOT / "ops/compose/proxy.yaml").read_text())["services"][
+        "proxy"
+    ]["image"]
+    config = (
+        (ROOT / "ops/haproxy/haproxy.cfg")
+        .read_text()
+        .replace(
+            "stats socket /run/haproxy/admin.sock mode 600 level admin",
+            "stats socket ipv4@127.0.0.1:19999 level admin",
+        )
+    )
+    proxy_root = tmp_path / "proxy"
+    (proxy_root / "maps").mkdir(parents=True)
+    (proxy_root / "haproxy.cfg").write_text(config)
+    (proxy_root / "maps/routes.map").write_text("prod prod_blue\ntest test_blue\n")
+    server = """import sys,time
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+class H(BaseHTTPRequestHandler):
+ def do_GET(self):
+  if self.path=='/slow':time.sleep(3)
+  body=sys.argv[2].encode();self.send_response(200)
+  self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+ def log_message(self,*a):pass
+ThreadingHTTPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()
+"""
+
+    def start(name, port, body):
+        return docker(
+            "run",
+            "-d",
+            "--name",
+            name,
+            "--pull",
+            "never",
+            "--init",
+            "--network",
+            "container:" + namespace,
+            python_image,
+            "python",
+            "-c",
+            server,
+            str(port),
+            body,
+        ).strip()
+
+    def control(command):
+        script = (
+            "import socket;s=socket.create_connection(('127.0.0.1',19999));s.sendall("
+            + repr((command + "\n").encode())
+            + ");s.shutdown(socket.SHUT_WR);data=b''\nwhile c:=s.recv(65536):data+=c\nprint(data.decode())"
+        )
+        return docker("exec", namespace, "python", "-c", script)
+
+    def request(port=18080, path="/"):
+        return """import urllib.request,urllib.error,json
+try:
+ r=urllib.request.urlopen(%r,timeout=15);print(json.dumps([r.status,r.read().decode()]))
+except urllib.error.HTTPError as e:print(json.dumps([e.code,'']))
+""" % (f"http://127.0.0.1:{port}{path}",)
+
+    def get(port=18080):
+        return json.loads(docker("exec", namespace, "python", "-c", request(port)))
+
+    slow = None
+    try:
+        docker(
+            "run",
+            "-d",
+            "--name",
+            namespace,
+            "--pull",
+            "never",
+            "--network",
+            "none",
+            python_image,
+            "sleep",
+            "300",
+        )
+        old_id = start(old, 18200, "old")
+        start(test, 18210, "test")
+        docker(
+            "run",
+            "-d",
+            "--name",
+            proxy,
+            "--pull",
+            "never",
+            "--network",
+            "container:" + namespace,
+            "--user",
+            "0:0",
+            "--mount",
+            f"type=bind,source={proxy_root},target=/usr/local/etc/haproxy,readonly",
+            proxy_image,
+        )
+        wait_for(lambda: get() == [200, "old"] and get(18081) == [200, "test"])
+        slow = subprocess.Popen(
+            ["docker", "exec", namespace, "python", "-c", request(path="/slow")],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        wait_for(lambda: backend_sessions(control("show stat"), "prod_blue") > 0)
+        deployment = Deployment("prod", tmp_path)
+        deployment.proxy = control
+        deployment.switch("green", recover=False)
+        assert get()[0] == 503 and get(18081) == [200, "test"]
+        output, error = slow.communicate(timeout=20)
+        assert slow.returncode == 0, error
+        assert json.loads(output) == [200, "old"]
+        wait_for(lambda: backend_sessions(control("show stat"), "prod_blue") == 0)
+        docker("kill", "--signal=TERM", old_id)
+        wait_for(lambda: json.loads(docker("inspect", old_id))[0]["State"]["Pid"] == 0)
+        assert get()[0] == 503
+        start(new, 18201, "new")
+        wait_for(lambda: get() == [200, "new"])
+        assert get(18081) == [200, "test"]
+        assert parse_routes(control("show map /usr/local/etc/haproxy/maps/routes.map")) == {
+            "prod": "prod_green",
+            "test": "test_blue",
+        }
+        assert parse_routes((proxy_root / "maps/routes.map").read_text()) == deployment.routes()
+    finally:
+        if slow and slow.poll() is None:
+            slow.terminate()
+            slow.wait(timeout=10)
+        for name in reversed(names):
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
 
 
 def test_postgres_role_scripts_allow_app_migrations_without_admin_privileges():

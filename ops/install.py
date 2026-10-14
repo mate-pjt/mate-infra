@@ -2,6 +2,9 @@
 """검토된 운영 파일만 VM에 설치한다. 서비스 시작·키 생성·DB 복원은 하지 않는다."""
 
 import argparse
+import contextlib
+import fcntl
+import json
 import os
 import stat
 import sys
@@ -39,10 +42,58 @@ def install_file(target: Path, content: bytes, mode: int) -> None:
             stream.write(content)
             os.fchown(stream.fileno(), 0, 0)
             os.fchmod(stream.fileno(), mode)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(temporary, target)
+        descriptor = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+@contextlib.contextmanager
+def installation_guard(state, pipelines):
+    """Backend -> Pipelines lock order; never replace either lock inode."""
+    with contextlib.ExitStack() as stack:
+        for lock in (state / "deploy.lock", pipelines / "deployment.lock"):
+            if lock.parent == pipelines and not pipelines.exists():
+                continue  # First installation has no Pipelines runtime to fence.
+            validate_path(lock, directory=False)
+            descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            stream = stack.enter_context(os.fdopen(descriptor, "r+"))
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for path, phases in (
+            (state / "prod-maintenance.json", {"complete", "deferred-busy"}),
+            (state / "ops-installation.json", {"complete"}),
+            (pipelines / "deployment.json", {"ready"}),
+            (pipelines / "backend-auth.json", {"complete"}),
+        ):
+            if path.exists() or path.is_symlink():
+                validate_path(path, directory=False)
+                if json.loads(path.read_text()).get("phase") not in phases:
+                    raise RuntimeError("Incomplete operation blocks installation.")
+        checkpoint = state / "ops-installation.json"
+        record = pipelines / "deployment.json"
+        previous = json.loads(record.read_text()) if record.exists() else None
+        guarded = previous | {"phase": "backend-tools-installing"} if previous else None
+
+        def publish(path, value):
+            install_file(path, (json.dumps(value, sort_keys=True) + "\n").encode(), 0o600)
+
+        publish(checkpoint, {"phase": "installing"})
+        if previous is not None:
+            publish(checkpoint, {"phase": "installing", "pipelines_before": previous})
+            publish(record, guarded)
+        yield
+        if previous is not None:
+            if json.loads(record.read_text()) != guarded:
+                raise RuntimeError("Installation fence changed; inspection required.")
+            publish(record, previous)
+        publish(checkpoint, {"phase": "complete"})
 
 
 def main():
@@ -75,7 +126,12 @@ def main():
         (Path("/etc/mate/prod/identity"), 0o750),
     ]
     files = (
+        "backend_maintenance.py",
         "deploy.py",
+        "deploy_pipelines.py",
+        "airflow_runtime/close_admission.sql",
+        "airflow_runtime/open_admission.sql",
+        "airflow_runtime/readiness.py",
         "runtime/logback-spring.xml",
         "compose/backend.yaml",
         "compose/backend-test.yaml",
@@ -97,9 +153,18 @@ def main():
         parser.error(str(error))
     if wrapper.exists() and not args.update:
         parser.error("mate-deploy already exists. Review before replacing it.")
+    # Only create the private state parent needed to acquire the first lock.
+    ensure_directory(Path("/opt/mate/state"))
+    os.chmod("/opt/mate/state", 0o700)
+    with installation_guard(Path("/opt/mate/state"), Path("/var/lib/mate-pipelines")):
+        publish_installation(source, destination, paths, files, routes, wrapper)
+    print("Installed root-owned deployment files. No services or credentials were created.")
+
+
+def publish_installation(source, destination, paths, files, routes, wrapper):
     for path, mode in paths:
         if path.is_symlink():
-            parser.error("Refusing to follow an installation symlink.")
+            raise RuntimeError("Refusing to follow an installation symlink.")
         ensure_directory(path)
         os.chmod(path, mode)
         os.chown(path, 0, 10001 if "/etc/mate/" in str(path) else 0)
@@ -109,7 +174,7 @@ def main():
         target = destination / relative
         ensure_directory(target.parent)
         if target.is_symlink():
-            parser.error("Refusing to replace an installation symlink.")
+            raise RuntimeError("Refusing to replace an installation symlink.")
         install_file(target, (source / relative).read_bytes(), 0o644)
     if not routes.exists():
         install_file(routes, (source / "haproxy/routes.map").read_bytes(), 0o600)
@@ -117,7 +182,6 @@ def main():
     install_file(
         wrapper, b'#!/bin/sh\nexec /usr/bin/python3 -I /opt/mate/ops/deploy.py "$@"\n', 0o755
     )
-    print("Installed root-owned deployment files. No services or credentials were created.")
 
 
 if __name__ == "__main__":
