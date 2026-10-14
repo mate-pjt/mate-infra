@@ -410,3 +410,48 @@ scheduler가 `PendingRollbackError`와 함께 exit 1로 종료했다. 이 실패
 최종 Backend JAR로 JVM/init·probe 2개도 다시 통과했다. 상세 증거와 검증 범위는 계획서 §18–20에 있다.
 shipping amd64 이미지는 arm64 호스트에서 실행했고, 로컬 용량 제한으로 정상 spawn fixture는 worker 2개를 사용했다.
 native amd64의 기본 32-worker 운영 용량을 증명한 것은 아니다. 최초 운영 설치·epoch 채택·운영 전환은 별도 승인과 확인이 필요하다.
+
+## 기본 Infra CI와 별도 Backend 실물 검사
+
+기본 CI는 전체 pytest를 `MATE_DOCKER_TESTS=1 MATE_BACKEND_RUNTIME_TESTS=0`으로 실행한다.
+일반 Docker 검사는 계속 수행하지만 **Backend 산출물을 사용하는 실물 검사 두 건은 제외**한다.
+CI step 이름과 pytest `-rs`의 skip 사유에 이 범위를 표시한다. 기본 CI green은 이 두 건의 성공을 뜻하지 않는다.
+Infra만 checkout하는 hosted CI에서는 다른 저장소의 JAR·test config를 자동으로 내려받거나 빌드하지 않는다.
+
+실물 검사는 별도 Backend 검증에서 인수한 checkout·commit SHA·승인 JAR SHA256과 사전에 로컬에
+준비한 runtime-base를 명시해 실행한다. 아래 자리표시는 해당 인수 값으로 교체해야 하며,
+JAR에서 방금 계산한 값을 승인 SHA 대신 넣으면 산출물 검산이 되지 않는다.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 MATE_DOCKER_TESTS=1 MATE_BACKEND_RUNTIME_TESTS=1 \
+MATE_PIPELINES_PG_QC=0 \
+MATE_BACKEND_CHECKOUT='/absolute/path/to/prepared-backend-checkout' \
+MATE_BACKEND_SOURCE_SHA='<approved-full-40-character-lowercase-commit-sha>' \
+MATE_BACKEND_JAR_SHA256='<approved-64-character-lowercase-jar-sha256>' \
+MATE_BACKEND_RUNTIME_BASE='<prepared-local-runtime-base-reference>' \
+.venv/bin/pytest -vv -rP \
+tests/test_backend_cutover.py::test_real_backend_probe_stdin_eof_and_process_deadline \
+tests/test_backend_cutover.py::test_real_backend_jvm_init_normal_term_has_no_remaining_process
+```
+
+checkout 안의 `mate-api/build/libs/mate-api-0.0.1-SNAPSHOT.jar`, `ops/runtime/Dockerfile`,
+`mate-api/src/test/resources/application-test.yml`을 고정 경로로 사용한다. 파일은 checkout 안에 있어야 하고,
+HEAD는 지정한 source SHA와 같아야 한다. 원본 JAR와 임시 복사본은 승인 SHA와 비교하며 실행 후 원본도 확인한다.
+source SHA는 checkout의 기준 commit 확인이다. dirty 작업본도 허용하지만 별도 인수·manifest 확인이 필요하며,
+모든 JAR 소스가 그 commit에 들어 있다는 증거로 사용하지 않는다. 실행 출력에는 HEAD/dirty 여부,
+JAR·Dockerfile·test config 해시, 실제 base/생성 이미지 ID와 플랫폼을 남긴다.
+
+`MATE_BACKEND_RUNTIME_TESTS`가 미설정 또는 정확히 `0`일 때만 두 건을 skip하며 Backend 입력을 조회하지 않는다.
+정확히 `1`이면 Docker 플래그도 `1`이어야 한다. 요청했는데 필수 입력이 없거나 형식·revision·checksum·파일·
+application stage·로컬 base의 linux/amd64 조건이 맞지 않으면 실패한다. 빈 값이나 다른 opt-in 값도 실패한다.
+sibling checkout이나 기존 로컬 태그로 대신하지 않는다.
+
+fixture는 UUID 임시 태그와 JAR/application-stage 최소 컨텍스트로 `--pull=false --network=none` 빌드만 한다.
+base ID의 빌드 전후 일치를 확인하고, 생성 이미지의 플랫폼·Java entrypoint를 검사한다.
+실제 컨테이너는 기존 `--pull never`, 격리 네트워크, read-only·UID·init·자원 제한을 유지한다.
+JVM 검사용 `postgres:16-alpine`도 로컬에 준비돼 있어야 한다. Gradle·이미지 pull·runtime-base 빌드는 이 fixture가 수행하지 않는다.
+
+별도 TEST는 **2 passed / 0 skipped / 0 setup error**, 실제 입력과 원본 JAR 불변, UUID 컨테이너·임시 이미지 잔여 0을
+기록해야 한다. §18–20의 기존 실물 성공은 이전 fixture 실행의 증거이며, 이번 명시 입력 방식의 독립 재검증 결과는
+후속 계획 기록으로 구분한다. 이 검사는 probe의 stdin/EOF·시간 제한과 실제 JVM/init 종료를 확인하며,
+운영 SSM/DB의 safe/busy 집계나 전체 운영 배포를 검증하지 않는다.

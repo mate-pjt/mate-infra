@@ -1,6 +1,6 @@
 # MAT-269 — 중단이 필요한 Backend 자동 배포 설계
 
-- 상태: **승인된 Infra 독립 TEST·REVIEW PASS — R1/R2 해소, 총괄 최종 QC 인계**. §15의 제품 교정 전 실패를 보존하며 §18에 실제 fixture 14 PASS·최종 검증, §19에 독립 REVIEW 판정과 한계를 기록한다. 운영 설치·전환 승인이나 native amd64/32-worker 용량 검증을 뜻하지 않는다.
+- 상태: **후속 CI fixture 독립 TEST PASS — REVIEW 인계**. hosted Infra CI의 산출물 준비 오류와 승인 계약은 §21, 구현은 §22, 기본 CI 조건의 로컬 전체 검사 916 PASS/16 SKIP 및 명시 입력 실물 2 PASS는 §23에 기록한다. §15와 §18–20의 기존 실패·PASS 증거를 보존한다. 후속 REVIEW·PR 갱신 후 hosted CI 성공과 운영 설치·전환 승인을 뜻하지 않는다.
 - 승인: 총괄 대화가 전달한 사용자 “이 방식으로 구현·테스트·리뷰 진행”을 2026-10-13 인수했다.
   rolling 유지, 준비 후 idle 10분 대기/계속 busy면 old 유지 보류, gate/old 정상 종료/잔존 구작업 검사,
   새 버전 확인 후 원래 수집 복구, Infra와 Backend 별도 변경이 승인 범위다. 최초 설치/운영 전환은 별도 확인한다.
@@ -15,6 +15,7 @@
 - 이 Infra에는 workflow launcher가 없다. 상위 AGENTS의 별도 visible design/implement/test/review 및 승인 gate를 직접 적용한다.
 - 최초 설계 대화는 이 계획서만 변경했다. 후속 구현 인수와 실제 검증 결과는 §11에 기록한다. 기존 MAT-253 계획은 Git 이력에 보존된다.
 - primary, MAT-264~266 dirty 작업, Backend/Pipelines 제품 파일은 수정하지 않는다.
+- 2026-10-14 후속 승인·현재 기준: 사용자는 현 배포 방식을 유지하고 CI 로컬 JAR 의존 수정 → 테스트·리뷰 → PR 진행을 승인했다. 운영 적용은 제외한다. 이번 DESIGN의 인수 HEAD는 `a12ab6047f6de3e02698a46cc80fdd70fbc76497`, 시작 시 clean이며 편집은 계획서뿐이다. 이번 후속 구현의 좁은 allowed_files는 §21을 적용한다.
 
 ## 1. 승인된 최소안
 
@@ -1130,3 +1131,401 @@ PYTHONDONTWRITEBYTECODE=1 MATE_DOCKER_TESTS=1 MATE_PIPELINES_PG_QC=0 /Users/sang
 - **TEST 파일·실행 소유권을 해제한다.** 실행 중인 TEST 명령·fixture는 없으며 별도 workflow state를
   만들거나 변경하지 않았다. 제품·테스트 수정, Linear/VM/SSM/운영 DB/수집/권한/credential/설치,
   Backend Gradle, commit/push/PR 작업은 없다. 최종 저장소 간 정합성 확인을 총괄로 인계한다.
+
+## 21. hosted Infra CI의 로컬 Backend 의존 분리 — DESIGN, 2026-10-14
+
+### 문제와 승인된 최소 변경
+
+사용자 승인: “CodeDeploy로 바꾸지 말고 현재 방식으로 필요한 것만 마무리하자. CI의 로컬 JAR 의존부터
+고치고 테스트·리뷰해서 PR까지 진행해줘. 운영 적용은 아직 하지 말고.” 총괄이 별도 DESIGN으로 인계했다.
+기존 배포 순서·운영 코드는 유지하며, 현재 수정은 **검사 요청과 준비된 입력의 구분**에 한정한다.
+
+총괄과 독립 TEST가 확인한 [GitHub run 38495094823](https://github.com/mate-pjt/mate-infra/actions/runs/38495094823/job/115628951301)은
+**851 PASS / 14 SKIP / setup ERROR 2건**이다. 이번 DESIGN은 이 결과를 재실행한 것으로 기록하지 않는다.
+TEST 대화 `01a134fc-5c33-7991-b35e-267853c11ec0`의 최근 읽기 전용 권고와 아래 소스를 독립 대조했다.
+
+- `tests/test_backend_cutover.py:211`의 공통 fixture는 `MATE_DOCKER_TESTS=1`만으로 sibling
+  `mate-backend-mat270`의 JAR/Dockerfile/test config와 `mate-infra-runtime-base:mat216-validation`을 요구한다.
+- `.github/workflows/ci.yml`은 Infra만 checkout하고 Docker 플래그를 켠 전체 pytest를 실행한다.
+  runtime-base는 **pytest 뒤** `mate-infra-runtime-base:validation`으로 빌드한다. 빌드 순서만 앞당겨도
+  Backend JAR·checkout·config 누락은 해결되지 않는다.
+- 현재 SHA 비교는 원본 JAR와 복사한 JAR 사이의 동일성 검사다. 별도 승인된 산출물과 일치하는지
+  판단하려면 호출자가 기대 SHA256을 제공해야 한다. 일반 Infra CI가 실물 2건까지 검증한다고 표시하면 안 된다.
+
+일반 Docker 검증은 유지하고 아래 두 테스트만 별도 Backend 연동 opt-in으로 분리한다.
+새 hosted job·cross-repo 자동 빌드/다운로드·credential/권한·CodeDeploy를 추가하지 않는다.
+
+### 명시 입력과 실패 조건
+
+| 입력 | 확정 계약 |
+| --- | --- |
+| `MATE_BACKEND_RUNTIME_TESTS` | 미설정 또는 정확히 `0`일 때만 실물 2건 skip. 정확히 `1`이면 실행 요청이며 빈 값·공백·기타 값은 실패 |
+| `MATE_DOCKER_TESTS` | Backend 연동 요청이 `1`이면 이것도 정확히 `1`이어야 함. Docker 미설치/daemon 불가도 실패 |
+| `MATE_BACKEND_CHECKOUT` | 호출자가 준비한 Backend checkout의 절대 경로. sibling/cwd/home 경로 기본값이나 자동 탐색 없음 |
+| `MATE_BACKEND_SOURCE_SHA` | 별도 Backend 인수에서 지정한 checkout의 full 40자리 소문자 commit SHA. 실제 `git rev-parse HEAD`와 대조 |
+| `MATE_BACKEND_JAR_SHA256` | 승인된 JAR의 64자리 소문자 SHA256. 원본 및 임시 복사본을 모두 이 값과 대조하며 실행 후 원본도 재확인 |
+| `MATE_BACKEND_RUNTIME_BASE` | 이미 로컬에 준비한 runtime-base image reference. 기존 태그 기본값 없음. inspect 성공 및 linux/amd64 확인 |
+
+checkout 입력은 다음 세 파일을 지정하는 묶음이다. 경로는 이 checkout 기준으로 고정하고 glob/최신 파일 탐색은 없다.
+config는 **같은 명시 checkout의 test 설정**을 사용하며 별도 운영 config/env/credential을 읽지 않는다.
+
+- JAR: `mate-api/build/libs/mate-api-0.0.1-SNAPSHOT.jar`
+- Dockerfile: `ops/runtime/Dockerfile`
+- test config: `mate-api/src/test/resources/application-test.yml`
+
+세 파일의 존재·일반 파일 여부와 checkout 밖으로의 우회가 없는지 먼저 확인한다. 요청된 필수값이 없거나
+공백뿐인 경우, checkout/revision 오류, checksum 형식·값 불일치, application stage 누락/중복,
+로컬 base 부재·inspect 실패·플랫폼 불일치는 **skip이 아닌 실패**다. 입력 실패 시 이미지 빌드/컨테이너 생성 없이 종료한다.
+일반 Docker skip 조건보다 Backend 요청 여부를 먼저 판정해, 요청 `1`이 Docker 비활성 때문에 숨지 않게 한다.
+요청이 없는 경우에는 Backend 경로 검사·git·Docker 호출을 하지 않는다. 이 조건은 모듈 전체가 아니라 두 실물 fixture에만 적용한다.
+
+`SOURCE_SHA`는 checkout 기준 revision 확인이다. dirty checkout에서 만든 JAR의 모든 소스가 해당 commit에
+들어 있다는 증명으로 확대하지 않는다. 이번 MAT-270 작업본은 실제로 dirty이므로, TEST는 §20의 승인된
+handoff/소스 manifest를 별도로 검산하고 JAR SHA와 함께 인수한다. 자동 빌드나 새 attestation 체계를 만들지 않는다.
+fixture는 checkout HEAD/dirty 여부, JAR SHA, Dockerfile/config SHA와 실제 base/image ID·플랫폼만 안전하게 기록한다.
+manifest 전체·설정 내용·환경변수 전체를 출력하지 않는다. 테스트가 입력에서 기대 SHA를 새로 계산해 채워 넣으면 검산이 아니므로 금지한다.
+
+### 기존 실물 검증과 격리 유지
+
+application stage의 기존 실행 내용을 그대로 사용해 승인 JAR를 임시 패키징한다. base만 명시한 로컬 입력으로
+바꾸며 Java entrypoint 일치 검사를 유지한다. base reference는 Dockerfile의 단일 FROM image 값이어야 하며
+공백/줄바꿈/추가 지시문을 허용하지 않는다. 명령은 shell 문자열이 아닌 기존 argv 호출을 유지한다.
+base의 실제 ID를 기록하고 빌드 전후 변경을 거절한다. 생성 이미지도 linux/amd64와 기존 entrypoint를 검사한다.
+
+- `docker build --platform=linux/amd64 --pull=false --network=none`, UUID 임시 태그,
+  최소 app.jar/application-stage build context를 유지한다. Infra fixture는 Gradle·runtime-base 재빌드·pull을 하지 않는다.
+- 실제 실행의 `--pull never`, network-none/공유 격리 namespace, read-only·UID·init·자원 제한·tmpfs를 유지한다.
+  JVM 검사의 기존 `postgres:16-alpine`도 사전에 로컬에 준비돼 있어야 한다. 없으면 실패하며 자동 다운로드하지 않는다.
+- `test_real_backend_probe_stdin_eof_and_process_deadline`: newline만 입력해 EOF가 열린 동안 자체 deadline,
+  빈 stdout·고정 timeout 코드·exit 20/PID 0/OOM=false, 다음 EOF 입력의 invalid-input 종료를 그대로 검사한다.
+- `test_real_backend_jvm_init_normal_term_has_no_remaining_process`: 같은 test config와 합성 DB에서
+  실제 Spring readiness → Docker init을 통한 TERM → exit 0/143·PID 0·OOM=false·Error 없음,
+  ID/image 불변과 `docker top`의 프로세스 부재 검사를 그대로 유지한다.
+- setup/실행 실패도 UUID fixture와 임시 태그 정리 대상이다. 사전 제공 base/JAR/checkout과 다른 컨테이너는
+  정리하지 않는다. 성공 증거에는 전용 컨테이너·임시 이미지 잔여 0을 포함한다.
+
+### 일반 CI와 hosted 자동 연동 검토
+
+기존 CI의 전체 pytest, `MATE_DOCKER_TESTS=1`, 일반 Docker 검사와 후속 runtime-base 빌드를 유지한다.
+같은 pytest step에 `MATE_BACKEND_RUNTIME_TESTS=0`을 명시하고 step 이름/주석 및 skip 사유로
+**실물 Backend 산출물 연동 2건 제외**를 드러낸다. `-rs`로 제외 사유를 보이게 할 수 있다.
+전체 pytest를 `-k 'not real_backend'`로 바꾸거나 기존 Docker 검증까지 끄지 않는다.
+
+현재 workflow의 권한은 `contents: read`이고 다른 저장소의 artifact/checkout/config 공급 단계가 없다.
+Backend workflow의 runtime artifact는 dev/main push에서만 게시되고 app.jar/Dockerfile/policy/manifest를 포함하며,
+이 테스트가 쓰는 `application-test.yml`은 포함하지 않는다. 해당 artifact의 source/run/retention 준비까지 필요하다.
+[GitHub의 기본 token은 해당 workflow 저장소에 한정](https://docs.github.com/en/actions/concepts/security/github_token)되고,
+[다른 저장소 artifact 다운로드](https://github.com/actions/download-artifact#download-artifacts-from-other-workflow-runs-or-repositories)는
+대상 저장소 접근 token과 repository/run 지정이 필요하다. 로컬 gh 인증을 hosted 권한으로 간주하지 않는다.
+**현행 권한·입력 공급 경로와 자동 다운로드 금지 범위에서는 hosted 자동 연동 단계를 추가하지 않는다.**
+새 권한이 필요한 방안은 root 판단 대상으로 남기며, credential 조회/추가나 승인 요청은 이번 최소 수정에 필요하지 않다.
+
+이번 완료 조건은 “기본 Infra CI 성공”과 “명시 입력으로 독립 TEST가 실물 2건 성공”의 두 증거다.
+기본 CI green을 실물 연동 PASS로 합산하지 않는다. `docs/backend-deployment.md`와 root의 PR 설명에
+실물 2건이 기본 CI 밖에서 어느 JAR/checkout/base로 실행됐는지, source dirty·플랫폼 한계를 함께 적는다.
+이 실행도 운영 SSM/DB·safe/busy 업무 집계·배포 순서 전체를 새로 검증한 결과는 아니다.
+
+### 이번 후속 allowed_files와 검증 인수
+
+이번 DESIGN은 `implementation_plan.md`만 편집한다. 별도 IMPLEMENT/TEST의 수정 범위는 다음 네 파일로 한정한다.
+§8의 이전 구현 범위가 이번 후속에서 운영 코드를 다시 수정할 권한을 뜻하지 않는다.
+
+- `tests/test_backend_cutover.py` — 두 실물 fixture의 명시 입력·사전검사와 경량 회귀. 기존 제품 protocol 테스트 유지.
+- `.github/workflows/ci.yml` — 기존 pytest step의 Backend 연동 제외 명시·가시성만 변경. 새 job·권한·순서 변경 없음.
+- `docs/backend-deployment.md` — 기본 CI/별도 연동의 범위, 입력, 실행 방법과 증거 한계.
+- `implementation_plan.md` — 구현·TEST·REVIEW 결과를 기존 기록 뒤에 추가.
+
+경량 회귀는 Docker mock과 임시 checkout을 사용해 다음을 확인한다. opt-in 파서만 따로 통과시키지 않고
+실제 fixture 준비 흐름이 검증된 입력을 쓰는지 연결해 확인한다.
+
+1. 일반 Docker 플래그만 켠 경우 두 실물 검사가 명시 사유로 skip하고 Backend 파일/git/Docker 접근이 없다.
+   기존 protocol 단위 검사는 실행되며 workflow의 Docker=1/Backend=0과 전체 pytest 실행도 유지된다.
+2. 요청 `1`에서 필수값 누락/빈 값, Docker 비활성, 잘못된 opt-in, revision/SHA 형식·불일치는 실패하며 skip하지 않는다.
+3. 파일/application stage/base/플랫폼 오류는 생성 전에 실패한다. copy SHA, entrypoint, base ID drift도 거절한다.
+4. 임의 명시 checkout/base가 실제 빌드·config 읽기에 쓰이고 sibling/기존 태그 fallback이 없다.
+   build/run 격리 옵션, 두 테스트 assertion, 실패 중 정리와 제공 입력 불변이 유지된다.
+
+IMPLEMENT는 전략 설명 후 위 범위의 fixture/경량 회귀/문서를 수정하고 focused + 전체 기본 pytest,
+Ruff check/format 및 diff check를 수행한다. root가 이후 별도 TEST → REVIEW를 순서대로 인계한다.
+TEST는 승인된 산출물 인수와 자원 사용 가능 여부를 확인한 뒤 다음 **두 node ID를 명시 선택**해 직접 실행한다.
+
+```text
+tests/test_backend_cutover.py::test_real_backend_probe_stdin_eof_and_process_deadline
+tests/test_backend_cutover.py::test_real_backend_jvm_init_normal_term_has_no_remaining_process
+```
+
+실행에는 위 필수 입력, `MATE_BACKEND_RUNTIME_TESTS=1 MATE_DOCKER_TESTS=1`, 기존 Infra pytest,
+`PYTHONDONTWRITEBYTECODE=1 MATE_PIPELINES_PG_QC=0`, `-vv -rP`를 사용한다.
+TEST는 **2 passed / 0 skipped / 0 setup error**, 명령·시간·Infra HEAD/diff·실제 입력 해시/이미지 ID,
+실행 전후 원본 JAR 불변과 잔여 fixture 0을 기록한다. 산출물이 없으면 실패/미실행으로 인계하며 자동 준비하지 않는다.
+§20의 JAR SHA `b94ad0442569ef842f09a62a23be9ead0a41c029ee112ba56f8c5923e4c54c93`는 이번 read-only 조사에서도
+일치했지만 향후 fixture 기본값으로 넣지 않는다. 실행 시 총괄이 인수한 기대값을 명시한다.
+실물 TEST 뒤 REVIEW가 CI 제외의 투명성·입력 검산·기존 assertion과 정리 보존을 독립 판정한다.
+root가 그 결과로 기존 PR16 갱신과 hosted CI 결과 확인을 진행한다. 이 DESIGN은 메시지 전달·운영·commit/push/PR을 하지 않는다.
+
+이번 최소안은 사용자 승인 범위 안에서 확정했으며 추가 질문 없이 IMPLEMENT에 인계 가능하다.
+기존 §1–20의 실행 기록은 보존한다. 이번 DESIGN은 테스트/Gradle/Docker/운영 실행 없이 코드·문서·인수 증거를 읽고
+계획서만 수정했다. 후속 테스트 성공 여부는 아직 미확인이다. DESIGN 편집 소유권을 해제한다.
+
+## 22. CI 로컬 JAR 의존 수정 — IMPLEMENT, 2026-10-14
+
+총괄의 §21 승인·DESIGN 소유권 해제 인계를 읽고 지정 worktree에서 구현했다.
+인수 HEAD `a12ab6047f6de3e02698a46cc80fdd70fbc76497`, branch `codex/MAT-269-maintenance-deploy`는 그대로다.
+시작 시 dirty 파일은 DESIGN이 수정한 `implementation_plan.md`뿐이었다. launcher/state 파일은 없으며
+별도 visible IMPLEMENT 대화에서 직접 수행했다. §21의 네 allowed file 안에서만 수정했다.
+
+### 변경한 동작
+
+- `tests/test_backend_cutover.py`: 공통 실물 fixture가 `MATE_BACKEND_RUNTIME_TESTS`를 먼저 판정한다.
+  미설정/정확한 0은 Backend 파일·Git·Docker 조회 없이 명시 사유로 skip한다. 요청 1에는 Docker=1과
+  checkout/source SHA/승인 JAR SHA/base가 모두 필요하다. 다른 opt-in 값·빈 입력은 실패다.
+- checkout의 고정 세 파일은 일반 파일·checkout 내부 경로인지 확인하고, Git top-level/HEAD를 대조한다.
+  dirty 여부는 거절 정책으로 추가하지 않고 출력에 기록한다. 원본/복사 JAR를 독립 제공 SHA와 비교하며,
+  test config와 Dockerfile 해시도 기록한다. source SHA는 기준 revision이며 별도 산출물 인수 증거를 대체하지 않는다.
+- application stage가 하나이며 마지막 stage인지 확인한 뒤 base만 명시 입력으로 바꾼다.
+  base에는 공백/줄바꿈/추가 Dockerfile 지시문을 허용하지 않는다. 로컬 base inspect와 linux/amd64,
+  빌드 전후 base ID, 생성 이미지 플랫폼과 기존 Java entrypoint를 검사한다.
+- 기존 UUID 태그·`--platform=linux/amd64 --pull=false --network=none` 최소 빌드 컨텍스트를 유지한다.
+  config는 빌드 후 임시 디렉터리에 저장하므로 app.jar/Dockerfile 외 파일을 컨텍스트에 넣지 않는다.
+  제공 JAR는 실행 실패 중에도 teardown에서 다시 검산하고 임시 이미지를 정리한다.
+  JVM 테스트는 로컬 PostgreSQL 이미지 존재를 컨테이너 생성 전에 확인한다. 자동 준비·pull은 없다.
+- `.github/workflows/ci.yml`: 기존 전체 pytest/Docker=1을 유지하고 Backend 실물=0을 명시했다.
+  step 이름에 실물 2건 제외를 표시하고 `-rs`로 skip 사유를 공개한다. job·권한·순서·후속 base 빌드는 그대로다.
+- `docs/backend-deployment.md`: 기본 CI와 별도 실물 검사 범위, 필수 입력·실행 방법·실패 기준과
+  source dirty/플랫폼/운영 검증 한계를 문서화했다. 로컬 작업 경로나 태그를 fixture 기본값으로 넣지 않았다.
+
+### 경량 검증과 self-audit
+
+기존 Infra `.venv`의 pytest/Ruff를 사용했다. 새 경량 61개 사례는 임시 합성 파일과 Git/Docker command mock을
+사용하지만 **실제 `backend_runtime_image` fixture 본체를 실행**한다. opt-in 파서만 별도 검증한 것이 아니다.
+누락·빈 입력·잘못된 opt-in, Docker 비활성, SHA 형식/값·revision·checkout root 불일치,
+파일 부재/디렉터리/외부 symlink, stage 누락/중복/추가 stage, Docker/base 오류·플랫폼,
+copy SHA·base ID drift·entrypoint, 실패 정리·원본 JAR 변경과 실제 명시 입력 사용을 확인했다.
+dirty/clean 출력과 설정 내용 비노출도 검증했다. 실제 Git 저장소나 Docker runtime의 대체 검증은 아니다.
+
+| 명령·조건 | 결과 |
+| --- | --- |
+| 초기 focused: Docker=0/Backend=0, 추가 검증 2건 전 `pytest -q -rs tests/test_backend_cutover.py --tb=short` | **95 passed, 2 skipped, 0.33초** |
+| 최종 focused: `PYTHONDONTWRITEBYTECODE=1 MATE_DOCKER_TESTS=1 MATE_BACKEND_RUNTIME_TESTS=0 MATE_PIPELINES_PG_QC=0 pytest -q -rs tests/test_backend_cutover.py --tb=short` | **97 passed, 2 skipped, 0.28초**, 실물 제외 사유 표시 |
+| 전체 기본: `PYTHONDONTWRITEBYTECODE=1 MATE_DOCKER_TESTS=0 MATE_BACKEND_RUNTIME_TESTS=0 MATE_PIPELINES_PG_QC=0 pytest -q -rs --disable-warnings --tb=short` | **900 passed, 28 skipped, 94 warnings, 7.09초** |
+| `ruff check __main__.py mate_infra ops tests` | **PASS** |
+| `ruff format --check __main__.py mate_infra ops tests` | **PASS, 65 files already formatted** |
+| `git diff --check` | **PASS** |
+
+실제 실물 두 함수의 모든 assertion AST를 HEAD와 비교해 동일함을 확인했고, diff에서 컨테이너 실행 옵션과
+finally 정리를 대조했다. probe 함수는 변경하지 않았다. JVM 함수는 config 전달과 로컬 PostgreSQL inspect만
+바뀌었으며 readiness·TERM·exit/PID/OOM/Error·ID/image·docker top 부재 assertion을 유지한다.
+운영 코드 `ops/*`와 다른 테스트 파일은 변경하지 않았다. 전체 기본 실행에서 skip한 Docker/PG 실물 검사를
+PASS에 합산하지 않는다. 이번 IMPLEMENT는 실제 Docker 호출·컨테이너/JVM 실행·Gradle을 수행하지 않았다.
+
+### 최신 Backend 인수 사실 — 설계 시점 기록과 구분
+
+§21의 “현재 dirty”는 DESIGN 조회 당시의 상태다. 이후 총괄이 MAT-270 commit/clean을 인계했으며,
+이번 IMPLEMENT에서도 아래 checkout의 HEAD·빈 `git status --porcelain`·세 파일 SHA256을 read-only로 직접 확인했다.
+기존 §20/21의 과거 실행·조회 기록은 변경하지 않는다.
+
+| 항목 | 최신 인수 값 |
+| --- | --- |
+| Backend checkout | `/Users/sanghoon/Desktop/shoon/project/mate/.worktrees/mate-backend-mat270` |
+| HEAD / 상태 | `b71380eb259b4d4f69d09a2aaf26560ef340f9d4` / **clean** |
+| 승인 JAR SHA256 — 직접 재확인 | `b94ad0442569ef842f09a62a23be9ead0a41c029ee112ba56f8c5923e4c54c93` |
+| Dockerfile SHA256 | `cad1374cb9958ada5f7624e84321fa73d97ec933f231589496a131132a77f50d` |
+| test config SHA256 | `7ddbd04ffff65d303b231721afbdf841d9f085a01dacd9b1ed403f18b52a5a61` |
+| runtime base — 총괄 인수 값, 이번 구현에서 Docker 조회 안 함 | `mate-infra-runtime-base:mat216-validation` |
+| base ID / platform — 총괄 인수 값 | `sha256:ce9e65409b1ad62630a5aa0604d52c6f3a4c68a623426f9bf5ef3cbcc9c23e34` / `linux/amd64` |
+
+총괄이 전달한 17파일 manifest 일치와 Backend PR120 게시 사실은 인수 정보이며 이 구현에서 별도 재검증하지 않았다.
+위 값은 다음 TEST의 명시 입력 근거다. fixture 기본값으로 사용하지 않았으며 TEST는 실행 직전 다시 확인해야 한다.
+
+### TEST 재인계와 소유권 해제
+
+**구현·경량 자가검증 PASS, 독립 실물 TEST·REVIEW 및 PR16 hosted CI 확인은 미완료**다.
+TEST는 총괄의 인수·자원 사용 확인 후 §21의 두 node ID를 명시 선택하고 위 source/JAR/base를 환경변수로 제공한다.
+source clean과 실제 입력/이미지 ID를 재확인하고, **2 passed / 0 skipped / 0 setup error**,
+원본 JAR 불변·UUID 컨테이너/임시 이미지 잔여 0을 별도 기록해야 한다. 실패하면 skip이나 자동 빌드로 대체하지 않는다.
+그 뒤 별도 REVIEW와 총괄의 PR 갱신/hosted CI 확인으로 이어간다. 기본 CI 성공과 실물 2건 성공을 합치지 않는다.
+
+수정 파일은 아래 네 개뿐이며 commit/push/PR, 다른 대화 메시지, 운영/SSM/DB/설치/권한/credential/Linear 변경은 없다.
+
+| 파일 | 구현 인계 SHA256 |
+| --- | --- |
+| `tests/test_backend_cutover.py` | `a60e09c61a9eeb2e205b44283a4580d4ac5db00e9f06386d12d6c1ec8fbec69f` |
+| `.github/workflows/ci.yml` | `c1df5042252761ce692ac8803a1b90da5a2cca18ae687e12e1dee4e118182003` |
+| `docs/backend-deployment.md` | `24b086d26700196a430dba8108bccd05877a7247c91eb0f8f26f755b1dee2fac` |
+| `implementation_plan.md` | 최종 저장 후 handoff에 별도 기록 |
+
+**IMPLEMENT 편집·실행 소유권을 해제한다.** 실행 중인 명령·fixture는 없고 launcher state는 만들지 않았다.
+총괄이 TEST로 인계할 수 있으며 이후 재지시 전까지 추가 편집·검증하지 않는다.
+
+## 23. CI 로컬 JAR 의존 수정 — 독립 TEST PASS, 2026-10-14
+
+### 인수와 독립 확인
+
+총괄이 사용자 승인, §21 계약, §22 IMPLEMENT 완료·소유권 해제 및 공유 heavy 자원 사용 가능을
+인계했다. 이 별도 TEST 대화 `01a134fc-5c33-7991-b35e-267853c11ec0`에서 직접 검증했다.
+checkout은 `/Users/sanghoon/Desktop/shoon/project/mate/.worktrees/mate-infra-mat269`, branch는
+`codex/MAT-269-maintenance-deploy`, HEAD는 `a12ab6047f6de3e02698a46cc80fdd70fbc76497`로 불변이다.
+인수 diff는 §21의 네 파일뿐이고 제품 `ops` diff는 없다. 구현 설명을 실행 증거로 대신하지 않았다.
+이 checkout에는 전용 workflow launcher/state가 없어 별도 state를 만들지 않았다.
+
+- 요청 미설정/정확한 0의 무조회 skip과 요청 1의 실패 분기를 코드·회귀로 확인했다. 누락/공백,
+  잘못된 opt-in·Docker 플래그·source/JAR SHA, checkout/file/stage/base/플랫폼 오류,
+  복사본 checksum, base drift, entrypoint 및 제공 입력 사용에 관한 기존 회귀를 직접 실행했다.
+- 독립 반례 **4건**을 허용 테스트 파일에 추가했다. 빌드 timeout, 이미지 준비 후 임시 config 저장 실패가
+  발생해도 정확한 UUID 임시 이미지만 정리하는지 확인했다. 이미지 정리 명령 자체가 timeout인 경우에도
+  원본 JAR 검산이 실행되는지, 그때 JAR가 바뀌면 변경 오류로 실패하는지 확인했다.
+  합성 파일과 command mock으로 실제 fixture 본체를 실행한 결과이며 실물 Docker 결과와 구분한다.
+- HEAD 대비 기존 probe/JVM 함수의 assertion AST 7개/8개가 각각 동일함을 직접 비교했다.
+  컨테이너 실행 옵션과 cleanup diff도 읽었으며 제품 protocol 검사와 실제 종료 기준을 완화하지 않았다.
+
+### 실행 전후 승인 입력 검산
+
+아래 값은 총괄의 승인 입력과 직접 비교했다. fixture의 기본값으로 넣지 않았다.
+
+| 입력/증거 | 검산 결과 |
+| --- | --- |
+| Backend checkout | `/Users/sanghoon/Desktop/shoon/project/mate/.worktrees/mate-backend-mat270` |
+| Backend HEAD / 상태 | `b71380eb259b4d4f69d09a2aaf26560ef340f9d4` / 실행 전후 **clean** |
+| 승인 JAR SHA256 | `b94ad0442569ef842f09a62a23be9ead0a41c029ee112ba56f8c5923e4c54c93`, 전후 불변 |
+| Dockerfile SHA256 | `cad1374cb9958ada5f7624e84321fa73d97ec933f231589496a131132a77f50d`, 전후 불변 |
+| test config SHA256 | `7ddbd04ffff65d303b231721afbdf841d9f085a01dacd9b1ed403f18b52a5a61`, 전후 불변 |
+| `/private/tmp/mat270-retest-evidence/handoff-sha256.txt` SHA256 | `42d59679ccbc8f7b3ed7b2273ba12e2a01f60fb0bf391a51405bac9e47d76d2a`, 전후 불변 |
+| 위 manifest 17개 항목 | 실행 전후 각각 직접 검산, 불일치 **0개** |
+| 명시 base | `mate-infra-runtime-base:mat216-validation` |
+| base ID / 플랫폼 | `sha256:ce9e65409b1ad62630a5aa0604d52c6f3a4c68a623426f9bf5ef3cbcc9c23e34` / `linux/amd64`, 전후 불변 |
+| 실제 임시 Backend 이미지 ID / 플랫폼 | `sha256:20ceccb26f41a3291ef8cf79130557b4cbe6548feaea0b370d95a5e5ca02c4dc` / `linux/amd64` |
+
+fixture 출력의 source clean·세 파일 해시·base/image ID를 직접 확인했고, 실행 중 probe 컨테이너의
+이미지 ID/플랫폼도 Docker에서 읽어 대조했다. 제공 base, `postgres:16-alpine`, 일반 CI용 고정
+Python/HAProxy/PostgreSQL 이미지의 로컬 존재를 실행 전에 확인했다. 다섯 이미지의 ID는 종료 후에도 동일하다.
+자동 다운로드·Gradle 빌드·runtime-base 재빌드 없이 이미 준비된 입력만 사용했다.
+
+### 직접 실행 명령과 결과
+
+모든 pytest는 지정 Infra worktree에서 기존
+`/Users/sanghoon/Desktop/shoon/project/mate/mate-infra/.venv/bin/pytest`로 실행했다.
+아래에서 `pytest`는 이 절대 경로이며, 공통 환경은 `PYTHONDONTWRITEBYTECODE=1 MATE_PIPELINES_PG_QC=0`이다.
+Docker fixture는 기본 CI 검사 종료·정리 확인 후 실물 두 건을 순차 실행했다.
+
+| 조건/명령 | 직접 결과 |
+| --- | --- |
+| `MATE_DOCKER_TESTS=0 MATE_BACKEND_RUNTIME_TESTS=0 pytest -q -rs --disable-warnings --tb=short tests/test_backend_cutover.py` | **101 passed, 2 skipped, 0.52초**, exit 0 |
+| `MATE_DOCKER_TESTS=1 MATE_BACKEND_RUNTIME_TESTS=0 pytest -q -rs --disable-warnings --tb=no --junitxml=/private/tmp/mat269-ci-local-20261014-01a134fc.xml` | **916 passed, 16 skipped, 94 warnings, 47.52초**, exit 0 |
+| 아래 명시 입력으로 실제 두 node ID만 선택 | **2 passed / 0 skipped / 0 errors / 0 failures, 146.52초**, exit 0 |
+| 기존 Infra `.venv/bin/ruff check __main__.py mate_infra ops tests` | **PASS** |
+| 기존 Infra `.venv/bin/ruff format --check __main__.py mate_infra ops tests` | **PASS, 65 files already formatted** |
+| `git diff --check` | **PASS** |
+
+실물 실행의 전체 입력과 선택은 다음과 같다.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 MATE_DOCKER_TESTS=1 MATE_BACKEND_RUNTIME_TESTS=1 \
+MATE_PIPELINES_PG_QC=0 \
+MATE_BACKEND_CHECKOUT=/Users/sanghoon/Desktop/shoon/project/mate/.worktrees/mate-backend-mat270 \
+MATE_BACKEND_SOURCE_SHA=b71380eb259b4d4f69d09a2aaf26560ef340f9d4 \
+MATE_BACKEND_JAR_SHA256=b94ad0442569ef842f09a62a23be9ead0a41c029ee112ba56f8c5923e4c54c93 \
+MATE_BACKEND_RUNTIME_BASE=mate-infra-runtime-base:mat216-validation \
+/Users/sanghoon/Desktop/shoon/project/mate/mate-infra/.venv/bin/pytest \
+-vv -rP --capture=tee-sys --tb=no \
+--junitxml=/private/tmp/mat269-backend-explicit-20261014-01a134fc.xml \
+tests/test_backend_cutover.py::test_real_backend_probe_stdin_eof_and_process_deadline \
+tests/test_backend_cutover.py::test_real_backend_jvm_init_normal_term_has_no_remaining_process
+```
+
+기본 CI 조건의 JUnit에서 `tests.test_docker_integration` **3 PASS**, `tests.test_haproxy_routing`
+**9 PASS**, 두 모듈 skip/failure/error **0개**를 확인했다. Backend 실물 두 건은 각각
+`Backend artifact integration excluded` 사유로 제외됐고, 나머지 14 SKIP은 기존 PG/Airflow 별도 opt-in이다.
+이것은 **기본 CI 조건의 로컬 실행**이며 수정 후 GitHub hosted CI 성공으로 표현하지 않는다.
+
+별도 실물 실행에서는 probe가 newline만으로 종료하지 않고 자체 deadline/고정 timeout 오류/exit 20을
+통과했으며, EOF가 있는 invalid-input 경로도 통과했다. 실제 Spring readiness 후 init/TERM 검사는
+**exit 143, PID 0, OOM=false**, Error 없음, 동일 ID/image와 프로세스 부재로 통과했다.
+JUnit도 정확히 tests=2, skipped=0, errors=0, failures=0이다. 두 증거를 기본 CI 성공에 합산하지 않는다.
+
+### 정리·변경 해시·REVIEW 인계
+
+실행 전, 기본 CI 종료 후, 실물 종료 후 전용 `mate269-*`/`mate-infra-*`/`mate-haproxy-*` 컨테이너와
+`mate269-backend-fixture:*` 태그를 읽기 전용 확인했고 모두 **0개**다. 각 테스트가 만든 UUID 자원만
+정리했으며 공유 lock/컨테이너/프로세스와 제공 이미지를 삭제하지 않았다.
+
+| 파일 | TEST 후 SHA256 |
+| --- | --- |
+| `tests/test_backend_cutover.py` — 독립 반례 4건 추가 | `f377a1a03c29cbaaabf6a62dcc4892209118d3ec7e159b835a4218f333928187` |
+| `.github/workflows/ci.yml` — 구현 인계 그대로 | `c1df5042252761ce692ac8803a1b90da5a2cca18ae687e12e1dee4e118182003` |
+| `docs/backend-deployment.md` — 구현 인계 그대로 | `24b086d26700196a430dba8108bccd05877a7247c91eb0f8f26f755b1dee2fac` |
+| 제품 `ops/backend_maintenance.py` — 불변 | `46a4984047eba703fb6a86884d36b51eb66112388c8d82e4aa67ef079bfcb230` |
+
+이번 TEST 편집은 `tests/test_backend_cutover.py`와 이 계획의 상태/§23뿐이다. 인수 이후 제품·CI·배포 문서는
+수정하지 않았다. 전체 diff는 승인된 네 파일 안이며 HEAD/branch와 `ops` 불변을 재확인했다.
+
+**판정: 승인된 CI fixture 분리의 독립 TEST PASS. TEST 파일·실행 소유권을 해제하고 REVIEW로 인계한다.**
+실행 중인 TEST 명령·fixture는 없다. 새 방식의 실제 JAR 검증은 이번 §23의 증거이며 §18–20의 과거 증거는 보존한다.
+후속 독립 REVIEW와 총괄의 PR 갱신·hosted CI 확인은 남아 있다. amd64 Backend 이미지는 arm64 호스트에서
+실행했다. 운영 safe/busy 업무 집계, 운영 SSM/DB·설치·전환, native amd64/32-worker 용량과 중단시간을
+검증한 결과는 아니다. Gradle·운영·권한/credential·Linear 쓰기·commit/push/PR 작업은 수행하지 않았다.
+
+## 24. CI 로컬 JAR 의존 수정 — 독립 REVIEW PASS, 2026-10-14
+
+### 판정과 검토 범위
+
+**판정: PASS. 이번 네 파일의 후속 변경에서 수정이 필요한 결함을 발견하지 못했다.**
+기존 제품 §19의 PASS는 유지하고 §21 승인 계약, §22 구현 인계, §23 독립 TEST와 현재 HEAD diff를
+직접 대조했다. checkout은 `/Users/sanghoon/Desktop/shoon/project/mate/.worktrees/mate-infra-mat269`,
+branch는 `codex/MAT-269-maintenance-deploy`, HEAD는
+`a12ab6047f6de3e02698a46cc80fdd70fbc76497`이다. 제품 `ops` diff는 없다.
+
+- 기본 CI의 전체 pytest, Docker=1, 기존 후속 runtime-base 빌드를 유지한다. Backend 실물=0,
+  step 이름과 `-rs` 제외 사유가 실물 2건의 미실행을 공개한다. 새 job·cross-repo 다운로드·권한은 없다.
+- 공통 fixture가 Backend 요청을 먼저 판정한다. 미설정/정확한 0만 입력 조회 없이 skip하며,
+  요청 1에서 Docker 비활성·필수값 누락·잘못된 입력·환경 오류는 실패한다. sibling checkout이나
+  기존 로컬 태그를 찾는 fallback은 없다.
+- 명시 checkout root/HEAD, 세 파일의 일반 파일·경로 포함 관계, 승인된 원본/복사 JAR SHA,
+  application stage, base/image 플랫폼·base ID·Java entrypoint 검사를 확인했다.
+  base 입력은 단일 FROM 값으로 제한하고 명령은 argv로 호출한다. 임시 build context는 JAR와
+  application stage뿐이며 config는 빌드 후 복사한다. 실제 승인 Dockerfile의 application stage도 대조했다.
+- 기존 build/run 격리, UUID 이름과 해당 자원 정리 경로를 유지한다. 새 fixture의 빌드·config 저장 예외와
+  이미지 정리 예외 중 원본 JAR 재검산은 TEST가 추가한 4개 반례를 포함해 직접 확인했다.
+  실제 probe/JVM 함수의 assertion AST는 HEAD와 각각 7개/8개가 동일하다. TERM·exit/PID/OOM·
+  ID/image·프로세스 부재 판정과 기존 컨테이너 정리를 완화하지 않았다.
+- 문서는 기본 CI와 별도 실물 성공, source revision과 JAR 승인 해시를 구분한다.
+  SOURCE_SHA만으로 JAR 빌드 출처를 증명한다고 주장하지 않으며 자동 빌드·이미지 준비를 추가하지 않는다.
+
+### 직접 확인한 검증과 증거
+
+독립 TEST 대화 `01a134fc-5c33-7991-b35e-267853c11ec0`의 완료 turn
+`01a13956-1fda-76c0-a22a-2e6e9be09e30`에서 명령·exit code·실행 출력과 최종 소유권 해제를 읽었다.
+계획의 결과 숫자만 인용하지 않고 보존된 두 JUnit 파일도 직접 파싱했다.
+
+| 구분 | 확인 결과 |
+| --- | --- |
+| REVIEW 직접 실행: `PYTHONDONTWRITEBYTECODE=1 MATE_DOCKER_TESTS=0 MATE_BACKEND_RUNTIME_TESTS=0 MATE_PIPELINES_PG_QC=0 /Users/sanghoon/Desktop/shoon/project/mate/mate-infra/.venv/bin/pytest -q -rs -p no:cacheprovider --disable-warnings --tb=short tests/test_backend_cutover.py` | **101 passed / 2 skipped, 0.48초**, exit 0; 실물 두 건의 제외 사유 표시 |
+| TEST의 기본 CI 조건 실행 출력·JUnit 대조 | **916 passed / 16 skipped**, errors/failures 0; 일반 Docker 3건·HAProxy 9건 PASS, 실물 두 건은 별도 제외 |
+| TEST의 명시 입력 실물 실행 출력·JUnit 대조 | **2 passed / 0 skipped / 0 errors / 0 failures**, 146.52초; JVM exit 143/PID 0/OOM=false |
+| TEST의 실행 전후 정리·이미지 검사 출력 대조 | 제공 이미지 5개 불변, 관련 UUID 컨테이너·임시 Backend 태그 0 |
+| REVIEW read-only 입력 검산 | Backend HEAD `b71380eb259b4d4f69d09a2aaf26560ef340f9d4`·clean, 승인 JAR/Dockerfile/config 해시 일치, manifest 17개 모두 일치 |
+
+JAR SHA256은 `b94ad0442569ef842f09a62a23be9ead0a41c029ee112ba56f8c5923e4c54c93`,
+manifest SHA256은 `42d59679ccbc8f7b3ed7b2273ba12e2a01f60fb0bf391a51405bac9e47d76d2a`다.
+TEST 출력의 실제 base ID는 `sha256:ce9e65409b1ad62630a5aa0604d52c6f3a4c68a623426f9bf5ef3cbcc9c23e34`,
+생성 이미지 ID는 `sha256:20ceccb26f41a3291ef8cf79130557b4cbe6548feaea0b370d95a5e5ca02c4dc`이며
+둘 다 linux/amd64다. REVIEW에서 Docker/Gradle을 다시 실행한 결과로 표현하지 않는다.
+
+### 검토 해시·한계·소유권 해제
+
+| 검토 대상 | SHA256 |
+| --- | --- |
+| `tests/test_backend_cutover.py` | `f377a1a03c29cbaaabf6a62dcc4892209118d3ec7e159b835a4218f333928187` |
+| `.github/workflows/ci.yml` | `c1df5042252761ce692ac8803a1b90da5a2cca18ae687e12e1dee4e118182003` |
+| `docs/backend-deployment.md` | `24b086d26700196a430dba8108bccd05877a7247c91eb0f8f26f755b1dee2fac` |
+| `implementation_plan.md` — §24 추가 전 인수본 | `194d49bbc79578f9d03945f12f44267c75030514ee1f9376d1db938bb08c3854` |
+| `ops/backend_maintenance.py` — 불변 | `46a4984047eba703fb6a86884d36b51eb66112388c8d82e4aa67ef079bfcb230` |
+
+이 REVIEW는 계획의 기존 마지막 절 뒤에 §24만 추가한다. 제품·테스트·CI·배포 문서와 기존 계획 내용은
+수정하지 않는다. TEST의 Ruff check/format PASS를 실제 출력으로 확인했고, 최종 저장 후
+append-only·위 파일 해시·HEAD/branch·diff check를 재확인한다.
+
+수정 후 GitHub hosted CI 성공과 PR16 갱신은 아직 총괄 단계에 남아 있다. 실물 Backend는 arm64 호스트의
+amd64 이미지 실행이며 native amd64/32-worker 용량, 운영 SSM/DB·safe/busy 업무 집계·전환 및 중단시간의
+검증이 아니다. REVIEW는 운영·권한/credential·설치·Linear 쓰기·commit/push/PR·다른 대화 메시지를 수행하지 않았다.
+**REVIEW 파일·실행 소유권을 해제한다.** 실행 중인 REVIEW 명령·fixture는 없으며 총괄이 PR16 갱신과
+hosted CI 확인을 이어갈 수 있다.

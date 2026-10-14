@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -210,23 +211,79 @@ def test_command_redacts_child_errors_and_bounds_subprocess(tmp_path, monkeypatc
 
 @pytest.fixture(scope="module")
 def backend_runtime_image(tmp_path_factory):
-    """Package an already-built MAT-270 JAR with its unchanged application Dockerfile stage."""
-    if os.environ.get("MATE_DOCKER_TESTS") != "1":
-        pytest.skip("Set MATE_DOCKER_TESTS=1 for isolated existing-JAR runtime tests")
-    backend = Path(__file__).resolve().parents[2] / "mate-backend-mat270"
-    jar = backend / "mate-api/build/libs/mate-api-0.0.1-SNAPSHOT.jar"
-    assert jar.is_file(), "Build MAT-270 separately through its authorized Backend workflow"
-    directory = tmp_path_factory.mktemp("mat269-backend-runtime")
-    base = "mate-infra-runtime-base:mat216-validation"
-    base_info = json.loads(subprocess.check_output(["docker", "image", "inspect", base]))[0]
+    """Package an explicitly supplied, independently approved Backend artifact."""
+    requested = os.environ.get("MATE_BACKEND_RUNTIME_TESTS")
+    if requested in (None, "0"):
+        pytest.skip(
+            "Backend artifact integration excluded: set MATE_BACKEND_RUNTIME_TESTS=1, "
+            "MATE_DOCKER_TESTS=1 and explicit checkout/source/JAR/base inputs for these two tests"
+        )
+    assert requested == "1", "MATE_BACKEND_RUNTIME_TESTS must be exactly 0 or 1 (or unset)"
+    assert os.environ.get("MATE_DOCKER_TESTS") == "1", "Backend runtime tests require Docker=1"
+    inputs = {}
+    for key in ("CHECKOUT", "SOURCE_SHA", "JAR_SHA256", "RUNTIME_BASE"):
+        value = os.environ.get("MATE_BACKEND_" + key)
+        assert value and value.strip(), "Missing MATE_BACKEND_" + key
+        inputs[key] = value
+    assert re.fullmatch(r"[0-9a-f]{40}", inputs["SOURCE_SHA"]), "Invalid Backend source SHA"
+    checksum = inputs["JAR_SHA256"]
+    assert re.fullmatch(r"[0-9a-f]{64}", checksum), "Invalid approved JAR SHA256"
+    base = inputs["RUNTIME_BASE"]
+    assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@-]*", base), "Invalid runtime base reference"
+    backend = Path(inputs["CHECKOUT"])
+    assert backend.is_absolute() and backend.is_dir(), (
+        "Backend checkout must be an absolute directory"
+    )
+    backend = backend.resolve(strict=True)
+    files = [
+        backend / relative
+        for relative in (
+            "mate-api/build/libs/mate-api-0.0.1-SNAPSHOT.jar",
+            "ops/runtime/Dockerfile",
+            "mate-api/src/test/resources/application-test.yml",
+        )
+    ]
+    for path in files:
+        assert path.is_file() and path.resolve(strict=True).is_relative_to(backend), (
+            "Backend input must be a regular file inside the explicit checkout: "
+            + str(path.relative_to(backend))
+        )
+    jar, dockerfile, test_config = files
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(backend), *args], stderr=subprocess.PIPE, text=True, timeout=10
+        ).strip()
+
+    assert Path(git("rev-parse", "--show-toplevel")).resolve() == backend, "Not a checkout root"
+    source = git("rev-parse", "HEAD")
+    assert source == inputs["SOURCE_SHA"], "Backend checkout revision differs from approved source"
+    dirty = bool(git("status", "--porcelain", "--untracked-files=normal"))
+    assert hashlib.sha256(jar.read_bytes()).hexdigest() == checksum, (
+        "Approved JAR checksum mismatch"
+    )
+    dockerfile_bytes, config_bytes = dockerfile.read_bytes(), test_config.read_bytes()
+    dockerfile_text = dockerfile_bytes.decode().replace("\r\n", "\n")
+    stages = list(re.finditer(r"(?im)^FROM[^\n]*\bAS[ \t]+application[ \t]*$", dockerfile_text))
+    assert len(stages) == 1 and stages[0].group().strip() == "FROM runtime-base AS application", (
+        "Expected exactly one unchanged application stage"
+    )
+    stage = dockerfile_text[stages[0].end() :]
+    assert not re.search(r"(?im)^[ \t]*FROM\b", stage), "Application must be the final stage"
+
+    def image_info(reference):
+        return json.loads(
+            subprocess.check_output(
+                ["docker", "image", "inspect", reference], stderr=subprocess.PIPE, timeout=30
+            )
+        )[0]
+
+    base_info = image_info(base)
     assert (base_info["Os"], base_info["Architecture"]) == ("linux", "amd64")
+    directory = tmp_path_factory.mktemp("mat269-backend-runtime")
     shutil.copyfile(jar, directory / "app.jar")
-    checksum = hashlib.sha256((directory / "app.jar").read_bytes()).hexdigest()
-    assert hashlib.sha256(jar.read_bytes()).hexdigest() == checksum
-    stage = (
-        (backend / "ops/runtime/Dockerfile")
-        .read_text()
-        .split("FROM runtime-base AS application", 1)[1]
+    assert hashlib.sha256((directory / "app.jar").read_bytes()).hexdigest() == checksum, (
+        "Copied JAR checksum mismatch"
     )
     (directory / "Dockerfile").write_text("FROM " + base + " AS application\n" + stage)
     tag = "mate269-backend-fixture:" + uuid.uuid4().hex[:12]
@@ -247,7 +304,9 @@ def backend_runtime_image(tmp_path_factory):
             timeout=120,
         )
         assert built.returncode == 0, built.stderr[-4000:]
-        info = json.loads(subprocess.check_output(["docker", "image", "inspect", tag]))[0]
+        assert image_info(base)["Id"] == base_info["Id"], "Runtime base changed during build"
+        info = image_info(tag)
+        assert (info["Os"], info["Architecture"]) == ("linux", "amd64")
         assert info["Config"]["Entrypoint"] == [
             "java",
             "-XX:MaxRAMPercentage=65.0",
@@ -258,15 +317,28 @@ def backend_runtime_image(tmp_path_factory):
         print(
             "MAT-269 isolated Backend artifact:",
             {
+                "source_sha": source,
+                "source_dirty": dirty,
                 "jar_sha256": checksum,
+                "dockerfile_sha256": hashlib.sha256(dockerfile_bytes).hexdigest(),
+                "test_config_sha256": hashlib.sha256(config_bytes).hexdigest(),
                 "image": info["Id"],
                 "base": base_info["Id"],
                 "platform": "linux/amd64",
             },
         )
-        yield SimpleNamespace(image=tag, backend=backend, directory=directory, info=info)
+        config = directory / "application-test.yml"
+        config.write_bytes(config_bytes)
+        yield SimpleNamespace(
+            image=tag, backend=backend, directory=directory, info=info, config=config
+        )
     finally:
-        subprocess.run(["docker", "image", "rm", tag], capture_output=True, timeout=30)
+        try:
+            subprocess.run(["docker", "image", "rm", tag], capture_output=True, timeout=30)
+        finally:
+            assert hashlib.sha256(jar.read_bytes()).hexdigest() == checksum, (
+                "Original approved JAR changed during runtime tests"
+            )
 
 
 def test_real_backend_probe_stdin_eof_and_process_deadline(backend_runtime_image):
@@ -349,9 +421,10 @@ def test_real_backend_jvm_init_normal_term_has_no_remaining_process(backend_runt
     runtime = backend_runtime_image
     prefix = "mate269-jvm-" + uuid.uuid4().hex[:12]
     database, app = prefix + "-db", prefix + "-app"
-    config = runtime.directory / "application-test.yml"
-    config.write_bytes(
-        (runtime.backend / "mate-api/src/test/resources/application-test.yml").read_bytes()
+    config = runtime.config
+    # The fixture never downloads images, including this synthetic database.
+    subprocess.check_output(
+        ["docker", "image", "inspect", "postgres:16-alpine"], stderr=subprocess.PIPE, timeout=30
     )
 
     def docker(*args):
@@ -463,3 +536,418 @@ def test_real_backend_jvm_init_normal_term_has_no_remaining_process(backend_runt
     finally:
         for name in (app, database):
             subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
+
+
+@pytest.fixture
+def runtime_fixture_inputs(tmp_path, tmp_path_factory, monkeypatch):
+    """Exercise the actual fixture with synthetic files and Git/Docker command seams."""
+    backend = tmp_path / "explicit-backend"
+    files = {
+        "jar": backend / "mate-api/build/libs/mate-api-0.0.1-SNAPSHOT.jar",
+        "dockerfile": backend / "ops/runtime/Dockerfile",
+        "config": backend / "mate-api/src/test/resources/application-test.yml",
+    }
+    contents = {
+        "jar": b"abc",
+        "dockerfile": (
+            b"FROM unused AS runtime-base\nFROM runtime-base AS application\n"
+            b"COPY app.jar /app/app.jar\nUSER 10001:10001\n"
+        ),
+        "config": b"fixture: explicit-test-config\n",
+    }
+    for key, path in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents[key])
+    inputs = {
+        "MATE_BACKEND_RUNTIME_TESTS": "1",
+        "MATE_DOCKER_TESTS": "1",
+        "MATE_BACKEND_CHECKOUT": str(backend),
+        "MATE_BACKEND_SOURCE_SHA": "a" * 40,
+        # Independently fixed digest for the synthetic b"abc" fixture, not read from its file.
+        "MATE_BACKEND_JAR_SHA256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "MATE_BACKEND_RUNTIME_BASE": "fixture.example/backend/base:approved-unit",
+    }
+    for key, value in inputs.items():
+        monkeypatch.setenv(key, value)
+    base = {"Id": "sha256:" + "c" * 64, "Os": "linux", "Architecture": "amd64"}
+    image = {
+        "Id": IMAGE_ID,
+        "Os": "linux",
+        "Architecture": "amd64",
+        "Config": {
+            "Entrypoint": [
+                "java",
+                "-XX:MaxRAMPercentage=65.0",
+                "-XX:+ExitOnOutOfMemoryError",
+                "-jar",
+                "/app/app.jar",
+            ]
+        },
+    }
+    state = {
+        "head": inputs["MATE_BACKEND_SOURCE_SHA"],
+        "top": str(backend),
+        "dirty": "",
+        "base_reads": 0,
+        "base_drift": False,
+        "failure": None,
+    }
+    calls, contexts = [], []
+
+    def output(args, **kwargs):
+        calls.append(args)
+        if args[0] == "git":
+            assert args[1:3] == ["-C", str(backend)]
+            if state["failure"] == "git":
+                raise subprocess.CalledProcessError(128, args)
+            return {
+                ("rev-parse", "--show-toplevel"): state["top"] + "\n",
+                ("rev-parse", "HEAD"): state["head"] + "\n",
+                ("status", "--porcelain", "--untracked-files=normal"): state["dirty"],
+            }[tuple(args[3:])]
+        assert args[:3] == ["docker", "image", "inspect"]
+        if state["failure"] == "docker-missing":
+            raise FileNotFoundError("synthetic missing Docker")
+        if state["failure"] == "inspect":
+            raise subprocess.CalledProcessError(1, args)
+        if args[3] == inputs["MATE_BACKEND_RUNTIME_BASE"]:
+            state["base_reads"] += 1
+            value = base.copy()
+            if state["base_drift"] and state["base_reads"] > 1:
+                value["Id"] = "sha256:" + "d" * 64
+        else:
+            assert args[3].startswith("mate269-backend-fixture:")
+            value = image
+        return json.dumps([value]).encode()
+
+    def run(args, **kwargs):
+        calls.append(args)
+        if args[:2] == ["docker", "build"]:
+            assert args[2:5] == ["--platform=linux/amd64", "--pull=false", "--network=none"]
+            assert args[5] == "-t" and args[6].startswith("mate269-backend-fixture:")
+            context = Path(args[-1])
+            contexts.append({path.name: path.read_bytes() for path in context.iterdir()})
+            return SimpleNamespace(
+                returncode=1 if state["failure"] == "build" else 0, stderr="synthetic build failure"
+            )
+        assert args[:3] == ["docker", "image", "rm"]
+        assert args[3].startswith("mate269-backend-fixture:")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "check_output", output)
+    monkeypatch.setattr(subprocess, "run", run)
+    return SimpleNamespace(
+        prepare=lambda: backend_runtime_image.__wrapped__(tmp_path_factory),
+        files=files,
+        contents=contents,
+        inputs=inputs,
+        base=base,
+        image=image,
+        state=state,
+        calls=calls,
+        contexts=contexts,
+    )
+
+
+@pytest.mark.parametrize("requested", [None, "0"])
+def test_backend_runtime_opt_out_does_not_access_backend_or_commands(
+    tmp_path_factory, monkeypatch, requested
+):
+    monkeypatch.setenv("MATE_DOCKER_TESTS", "1")
+    if requested is None:
+        monkeypatch.delenv("MATE_BACKEND_RUNTIME_TESTS", raising=False)
+    else:
+        monkeypatch.setenv("MATE_BACKEND_RUNTIME_TESTS", requested)
+    with monkeypatch.context() as guard:
+        for target, name in ((subprocess, "run"), (subprocess, "check_output"), (Path, "is_dir")):
+            guard.setattr(
+                target, name, lambda *a, **k: pytest.fail("Opt-out must not inspect inputs")
+            )
+        with pytest.raises(pytest.skip.Exception, match="Backend artifact integration excluded"):
+            next(backend_runtime_image.__wrapped__(tmp_path_factory))
+
+
+@pytest.mark.parametrize("requested", ["", " ", "true", "2"])
+def test_backend_runtime_invalid_opt_in_fails(runtime_fixture_inputs, monkeypatch, requested):
+    model = runtime_fixture_inputs
+    monkeypatch.setenv("MATE_BACKEND_RUNTIME_TESTS", requested)
+    with pytest.raises(AssertionError, match="must be exactly"):
+        next(model.prepare())
+    assert not model.calls
+
+
+@pytest.mark.parametrize("flag", [None, "0", "", "true"])
+def test_backend_runtime_request_cannot_hide_behind_docker_skip(
+    runtime_fixture_inputs, monkeypatch, flag
+):
+    model = runtime_fixture_inputs
+    if flag is None:
+        monkeypatch.delenv("MATE_DOCKER_TESTS")
+    else:
+        monkeypatch.setenv("MATE_DOCKER_TESTS", flag)
+    with pytest.raises(AssertionError, match="require Docker=1"):
+        next(model.prepare())
+    assert not model.calls
+
+
+@pytest.mark.parametrize("key", ["CHECKOUT", "SOURCE_SHA", "JAR_SHA256", "RUNTIME_BASE"])
+@pytest.mark.parametrize("value", [None, "", " "])
+def test_backend_runtime_missing_inputs_fail_before_commands(
+    runtime_fixture_inputs, monkeypatch, key, value
+):
+    model = runtime_fixture_inputs
+    if value is None:
+        monkeypatch.delenv("MATE_BACKEND_" + key)
+    else:
+        monkeypatch.setenv("MATE_BACKEND_" + key, value)
+    with pytest.raises(AssertionError, match="Missing MATE_BACKEND_" + key):
+        next(model.prepare())
+    assert not model.calls
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("CHECKOUT", "relative/backend"),
+        ("SOURCE_SHA", "a" * 39),
+        ("SOURCE_SHA", "A" * 40),
+        ("JAR_SHA256", "b" * 63),
+        ("JAR_SHA256", "B" * 64),
+        ("RUNTIME_BASE", "base AS other"),
+        ("RUNTIME_BASE", "base\nRUN false"),
+        ("RUNTIME_BASE", "--pull=true"),
+    ],
+)
+def test_backend_runtime_invalid_inputs_fail_before_commands(
+    runtime_fixture_inputs, monkeypatch, key, value
+):
+    model = runtime_fixture_inputs
+    monkeypatch.setenv("MATE_BACKEND_" + key, value)
+    with pytest.raises(AssertionError):
+        next(model.prepare())
+    assert not model.calls
+
+
+@pytest.mark.parametrize("file", ["jar", "dockerfile", "config"])
+@pytest.mark.parametrize("fault", ["missing", "directory", "outside-symlink"])
+def test_backend_runtime_files_must_stay_inside_checkout(
+    runtime_fixture_inputs, tmp_path, file, fault
+):
+    model = runtime_fixture_inputs
+    path = model.files[file]
+    path.unlink()
+    if fault == "directory":
+        path.mkdir()
+    elif fault == "outside-symlink":
+        outside = tmp_path / "outside-input"
+        outside.write_bytes(model.contents[file])
+        path.symlink_to(outside)
+    with pytest.raises(AssertionError, match="regular file inside"):
+        next(model.prepare())
+    assert not model.calls
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["head", "checkout-root", "git", "jar", "stage-missing", "stage-duplicate", "stage-not-final"],
+)
+def test_backend_runtime_invalid_source_never_builds(runtime_fixture_inputs, fault):
+    model = runtime_fixture_inputs
+    if fault == "head":
+        model.state["head"] = "b" * 40
+    elif fault == "checkout-root":
+        model.state["top"] = str(model.files["jar"].parent)
+    elif fault == "git":
+        model.state["failure"] = fault
+    elif fault == "jar":
+        model.files["jar"].write_bytes(b"unapproved")
+    else:
+        content = model.contents["dockerfile"].decode()
+        if fault == "stage-missing":
+            content = content.replace("AS application", "AS other")
+        elif fault == "stage-duplicate":
+            content += "FROM runtime-base AS application\n"
+        else:
+            content += "FROM other AS final\n"
+        model.files["dockerfile"].write_text(content)
+    with pytest.raises((AssertionError, subprocess.CalledProcessError)):
+        next(model.prepare())
+    assert not any(call[0] == "docker" for call in model.calls)
+
+
+@pytest.mark.parametrize("fault", ["docker-missing", "inspect", "os", "architecture", "copy"])
+def test_backend_runtime_unavailable_base_or_bad_copy_never_builds(
+    runtime_fixture_inputs, monkeypatch, fault
+):
+    model = runtime_fixture_inputs
+    if fault == "os":
+        model.base["Os"] = "windows"
+    elif fault == "architecture":
+        model.base["Architecture"] = "arm64"
+    elif fault == "copy":
+        monkeypatch.setattr(shutil, "copyfile", lambda src, dst: dst.write_bytes(b"corrupted"))
+    else:
+        model.state["failure"] = fault
+    with pytest.raises((AssertionError, FileNotFoundError, subprocess.CalledProcessError)):
+        next(model.prepare())
+    assert not any(call[:2] == ["docker", "build"] for call in model.calls)
+
+
+@pytest.mark.parametrize("fault", ["build", "base-drift", "image-platform", "entrypoint"])
+def test_backend_runtime_failed_packaging_cleans_only_temporary_image(
+    runtime_fixture_inputs, fault
+):
+    model = runtime_fixture_inputs
+    if fault == "base-drift":
+        model.state["base_drift"] = True
+    elif fault == "image-platform":
+        model.image["Architecture"] = "arm64"
+    elif fault == "entrypoint":
+        model.image["Config"]["Entrypoint"] = ["sh"]
+    else:
+        model.state["failure"] = fault
+    with pytest.raises(AssertionError):
+        next(model.prepare())
+    builds = [call for call in model.calls if call[:2] == ["docker", "build"]]
+    assert len(builds) == 1
+    assert model.calls[-1] == ["docker", "image", "rm", builds[0][6]]
+    assert model.files["jar"].read_bytes() == b"abc"
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_backend_runtime_uses_explicit_artifacts_and_records_source(
+    runtime_fixture_inputs, capsys, dirty
+):
+    model = runtime_fixture_inputs
+    model.state["dirty"] = " M synthetic-source\n" if dirty else ""
+    preparation = model.prepare()
+    runtime = next(preparation)
+    try:
+        assert runtime.backend == Path(model.inputs["MATE_BACKEND_CHECKOUT"])
+        assert runtime.config.read_bytes() == model.contents["config"]
+        assert model.contexts == [
+            {
+                "app.jar": b"abc",
+                "Dockerfile": (
+                    "FROM "
+                    + model.inputs["MATE_BACKEND_RUNTIME_BASE"]
+                    + " AS application\n\nCOPY app.jar /app/app.jar\nUSER 10001:10001\n"
+                ).encode(),
+            }
+        ]
+        output = capsys.readouterr().out
+        assert model.inputs["MATE_BACKEND_SOURCE_SHA"] in output
+        assert model.inputs["MATE_BACKEND_JAR_SHA256"] in output
+        assert model.base["Id"] in output and runtime.info["Id"] in output
+        assert "'source_dirty': " + str(dirty) in output
+        assert "dockerfile_sha256" in output and "test_config_sha256" in output
+        assert "explicit-test-config" not in output and "synthetic-source" not in output
+    finally:
+        preparation.close()
+    assert model.calls[-1] == ["docker", "image", "rm", runtime.image]
+    assert all(path.read_bytes() == model.contents[key] for key, path in model.files.items())
+
+
+@pytest.mark.parametrize("jar_changed", [False, True])
+def test_backend_runtime_rechecks_original_jar_even_after_test_failure(
+    runtime_fixture_inputs, jar_changed
+):
+    model = runtime_fixture_inputs
+    preparation = model.prepare()
+    runtime = next(preparation)
+    if jar_changed:
+        model.files["jar"].write_bytes(b"changed during test")
+    error = AssertionError if jar_changed else RuntimeError
+    message = "Original approved JAR changed" if jar_changed else "synthetic consumer failure"
+    with pytest.raises(error, match=message):
+        preparation.throw(RuntimeError("synthetic consumer failure"))
+    assert model.calls[-1] == ["docker", "image", "rm", runtime.image]
+
+
+def test_backend_runtime_missing_postgres_fails_before_container_creation(tmp_path, monkeypatch):
+    runtime = SimpleNamespace(config=tmp_path / "test-config", image="synthetic-backend")
+
+    def missing(args, **kwargs):
+        assert args == ["docker", "image", "inspect", "postgres:16-alpine"]
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(subprocess, "check_output", missing)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: pytest.fail("Missing PostgreSQL must not create containers"),
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        test_real_backend_jvm_init_normal_term_has_no_remaining_process(runtime)
+
+
+@pytest.mark.parametrize("fault", ["build-timeout", "config-write"])
+def test_backend_runtime_setup_exception_cleans_its_image(
+    runtime_fixture_inputs, monkeypatch, fault
+):
+    model = runtime_fixture_inputs
+    original_run = subprocess.run
+    original_write = Path.write_bytes
+
+    def run(args, **kwargs):
+        result = original_run(args, **kwargs)
+        if fault == "build-timeout" and args[:2] == ["docker", "build"]:
+            raise subprocess.TimeoutExpired(args, 120)
+        return result
+
+    def write(path, content):
+        if fault == "config-write" and path.name == "application-test.yml":
+            raise OSError("synthetic config write failure")
+        return original_write(path, content)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(Path, "write_bytes", write)
+    error = subprocess.TimeoutExpired if fault == "build-timeout" else OSError
+    with pytest.raises(error):
+        next(model.prepare())
+    builds = [call for call in model.calls if call[:2] == ["docker", "build"]]
+    assert len(builds) == 1
+    assert model.calls[-1] == ["docker", "image", "rm", builds[0][6]]
+    assert all(path.read_bytes() == model.contents[key] for key, path in model.files.items())
+
+
+@pytest.mark.parametrize("jar_changed", [False, True])
+def test_backend_runtime_cleanup_exception_still_checks_original_jar(
+    runtime_fixture_inputs, monkeypatch, jar_changed
+):
+    model = runtime_fixture_inputs
+    preparation = model.prepare()
+    runtime = next(preparation)
+    original_run = subprocess.run
+
+    def run(args, **kwargs):
+        original_run(args, **kwargs)
+        assert args == ["docker", "image", "rm", runtime.image]
+        raise subprocess.TimeoutExpired(args, 30)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if jar_changed:
+        model.files["jar"].write_bytes(b"changed while cleanup fails")
+    error = AssertionError if jar_changed else subprocess.TimeoutExpired
+    with pytest.raises(error) as caught:
+        preparation.close()
+    if jar_changed:
+        assert "Original approved JAR changed" in str(caught.value)
+    assert model.calls[-1] == ["docker", "image", "rm", runtime.image]
+
+
+def test_ci_keeps_full_docker_suite_and_explicit_backend_artifact_exclusion():
+    import yaml
+
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_text())
+    assert workflow["permissions"] == {"contents": "read"}
+    steps = workflow["jobs"]["verify"]["steps"]
+    tests = [step for step in steps if "pytest" in step.get("run", "")]
+    assert len(tests) == 1
+    step = tests[0]
+    assert step["run"] == "uv run pytest -q -rs"
+    assert step["env"]["MATE_DOCKER_TESTS"] == "1"
+    assert step["env"]["MATE_BACKEND_RUNTIME_TESTS"] == "0"
+    assert "excludes 2 Backend artifact integration tests" in step["name"]
+    assert any("docker build --target runtime-base" in s.get("run", "") for s in steps)
