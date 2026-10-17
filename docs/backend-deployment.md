@@ -348,3 +348,110 @@ curl --fail http://127.0.0.1:18211/actuator/health/readiness
 첫 배포 성공만으로 무중단 재배포가 검증되지는 않는다. 두 번째 배포에서는 지속 요청 중
 슬롯 전환, 새 슬롯 readiness, 이전 슬롯 종료, migration 재적용 없음까지 확인해야 한다.
 이미지나 설정의 rollback 실검증도 별도로 기록한다. AI/OCR·Pipeline 연동은 별도 범위다.
+
+## Maintenance 자동화 작업본 (MAT-269, 운영 미승인)
+
+이미지의 `io.mate.deploy.schema=1`, `mode`, `writer-epoch`, `run-id`,
+`verify-attempt`와 OCI source/revision을 검사한다. mode는 `rolling|maintenance`이고
+label 누락을 rolling으로 해석하지 않는다. prod wrapper와 sudoers는 여전히 고정 digest
+한 인자만 받는다. test는 기존 rolling 경로이며 prod ledger/probe/admission을 읽지 않는다.
+
+maintenance는 이미지 pull/Compose 검증과 read-only probe를 먼저 완료하고 최대 600초
+자연 idle을 기다린다. 계속 busy면 기존 서버·HTTP route·gate·DAG pause를 유지하며
+`DEFERRED_BUSY`/exit 2로 보류한다. 원자 full gate 설치 후 기존 scheduler의 정확한
+ID/image/StartedAt/PID/RestartCount를 재확인하고 restart를 끈 뒤 TERM한다. 90초 안에
+exit 0·OOM=false·PID 0을 확인하고 durable 정상 종료 receipt를 남겨야 HTTP를 바꿀 수 있다.
+먼저 crash/restart한 scheduler는 배포자가 정상 종료한 것으로 인정하지 않는다.
+그 다음 빈 후보 슬롯으로 HTTP를 전환해 새 요청은 503을 받으며 기존 연결은 완료하게 한다.
+HTTP drain과 pending drain은
+각 300초, old TERM 관찰은 900초다. old의 restart를 끄고 정확한 컨테이너/PID/exit 및
+writer inventory를 확인한 뒤 마지막 probe가 safe여야 후보를 `--pull never`로 시작한다.
+maintenance는 rolling의 old route rollback 경로를 호출하지 않는다. 후보가 정상화되면
+소유한 gate만 열고 동일 scheduler ID를 restart=no 상태로 기동한다. 명시적 start로 초기화된
+RestartCount=0과 새 StartedAt/PID를 이후 실행 비교 기준으로 기록한다. 새 StartedAt 이후의
+DB heartbeat가 생성되고 다시 진전하며 전체 readiness가 통과해야 원래 restart 정책
+`unless-stopped`를 복원한다. 기동·새 heartbeat 검증 예산은 120초다.
+
+probe는 동일 candidate digest/image ID의 `--mate-cutover-probe` 단일 인자다. root가
+최대 256 bytes JSON 한 줄과 EOF를 보내고 60초 안의 정상 종료·빈 stderr·정확한 stdout을
+검산한다. 0→1/V128과 1→1/V129만 지원한다. safe/count=0은 전역 legacy/v2 업종
+nonterminal Job 부재만 뜻한다. current/run/deleted/retry 시점으로 제외하지 않으며,
+v3 또는 다른 업무 완료와 전체 old 프로세스 부재는 이 count로 증명하지 않는다.
+Infra는 업무 SQL이나 credential 조회를 구현하지 않는다.
+
+root 상태는 `/opt/mate/state/prod-maintenance.json`, `prod-release.json`이다.
+Backend deploy lock → Pipelines deployment lock 순서로 취득하고, 자식 효과 전에
+Backend intent와 Pipelines non-ready fence를 저장한다. preflight probe도 이전 호출이
+살아남을 수 있으므로 이 fence 안에서 실행한다. gate는 트랜잭션에서 받은 trigger/function
+OID·xmin·정의로 식별한다. 닫을 때는 같은 table lock 안에서 최초 identity가 그대로인지 DDL 전에
+재검사하고, 열 때도 같은 table lock 안에서 소유권을 다시 비교한다. 중간에 다른 gate가 설치되면
+덮어쓰거나 자신의 gate로 채택하지 않는다.
+처음 closed였던 gate와 모든 DAG pause는 보존한다. 원래 closed인 경우 모든 DAG가 paused여야
+시작·복원이 가능하다. scheduler 정지 중에는 소유한 정상 종료 receipt, 같은 API/processor/metadata의
+정상 상태, closed+idle gate를 함께 검사한다. 기존 readiness 검사에 scheduler 생략 옵션을 넣지 않는다.
+timeout·취소·기록 실패에서 자동 복구·재시도·강제 종료는 하지 않는다. 이미 open이 가능해진 `restoring-admission`
+이후에는 새 작업을 다시 중단하지 않는다.
+
+최초 설치는 별도 관리자 승인 대상이다. 도구 설치는 두 lock 아래 파일별 fsync 게시와
+`ops-installation.json`을 사용하며 중간 실패는 배포를 차단한다. 원래 route와 lock inode는
+교체하지 않는다. `prepare_prod_runner.py`는 모든 새 의존성의 설치본 byte 일치를 검사한다.
+기존 writer의 epoch/이미지/컨테이너와 `compose-slots-only` topology는 실제 최초 설치에서
+명시 채택해야 한다. ledger가 없다고 epoch 0으로 자동 채택하지 않는다. topology 검사는
+허용된 슬롯, prod identity mount, host UID/JVM process의 drift 검사이며 임의 root 프로그램을
+알아내는 범용 검사가 아니다. 기존 MAT-270 JAR을 동일 application Dockerfile 단계로 패키징한
+격리 fixture에서 readiness 후 init/TERM의 exit 143·PID 0·OOM=false와 프로세스 부재를 확인했다.
+운영 writer topology와 최초 legacy epoch 채택은 이 검증과 별도의 관리자 확인이다.
+
+**검증 상태:** 보완 전 실제 Airflow 3.2.1에서 unpaused scheduled DAG가 full gate 동안 due가 되면
+scheduler가 `PendingRollbackError`와 함께 exit 1로 종료했다. 이 실패는 계획서 §11과 음성 회귀에
+보존한다. 승인된 수명주기는 shipping 이미지에서 실제 spawn 작업 완료·scheduler exit 0·동일 ID 재기동·
+새 heartbeat 진전·pause 보존을 통과했다. closed+paused 및 선행 crash/restart 거절도 검증했다.
+독립 Python 회귀 839개와 실제 격리 fixture 14개가 통과했고 독립 리뷰를 마쳤다.
+최종 Backend JAR로 JVM/init·probe 2개도 다시 통과했다. 상세 증거와 검증 범위는 계획서 §18–20에 있다.
+shipping amd64 이미지는 arm64 호스트에서 실행했고, 로컬 용량 제한으로 정상 spawn fixture는 worker 2개를 사용했다.
+native amd64의 기본 32-worker 운영 용량을 증명한 것은 아니다. 최초 운영 설치·epoch 채택·운영 전환은 별도 승인과 확인이 필요하다.
+
+## 기본 Infra CI와 별도 Backend 실물 검사
+
+기본 CI는 전체 pytest를 `MATE_DOCKER_TESTS=1 MATE_BACKEND_RUNTIME_TESTS=0`으로 실행한다.
+일반 Docker 검사는 계속 수행하지만 **Backend 산출물을 사용하는 실물 검사 두 건은 제외**한다.
+CI step 이름과 pytest `-rs`의 skip 사유에 이 범위를 표시한다. 기본 CI green은 이 두 건의 성공을 뜻하지 않는다.
+Infra만 checkout하는 hosted CI에서는 다른 저장소의 JAR·test config를 자동으로 내려받거나 빌드하지 않는다.
+
+실물 검사는 별도 Backend 검증에서 인수한 checkout·commit SHA·승인 JAR SHA256과 사전에 로컬에
+준비한 runtime-base를 명시해 실행한다. 아래 자리표시는 해당 인수 값으로 교체해야 하며,
+JAR에서 방금 계산한 값을 승인 SHA 대신 넣으면 산출물 검산이 되지 않는다.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 MATE_DOCKER_TESTS=1 MATE_BACKEND_RUNTIME_TESTS=1 \
+MATE_PIPELINES_PG_QC=0 \
+MATE_BACKEND_CHECKOUT='/absolute/path/to/prepared-backend-checkout' \
+MATE_BACKEND_SOURCE_SHA='<approved-full-40-character-lowercase-commit-sha>' \
+MATE_BACKEND_JAR_SHA256='<approved-64-character-lowercase-jar-sha256>' \
+MATE_BACKEND_RUNTIME_BASE='<prepared-local-runtime-base-reference>' \
+.venv/bin/pytest -vv -rP \
+tests/test_backend_cutover.py::test_real_backend_probe_stdin_eof_and_process_deadline \
+tests/test_backend_cutover.py::test_real_backend_jvm_init_normal_term_has_no_remaining_process
+```
+
+checkout 안의 `mate-api/build/libs/mate-api-0.0.1-SNAPSHOT.jar`, `ops/runtime/Dockerfile`,
+`mate-api/src/test/resources/application-test.yml`을 고정 경로로 사용한다. 파일은 checkout 안에 있어야 하고,
+HEAD는 지정한 source SHA와 같아야 한다. 원본 JAR와 임시 복사본은 승인 SHA와 비교하며 실행 후 원본도 확인한다.
+source SHA는 checkout의 기준 commit 확인이다. dirty 작업본도 허용하지만 별도 인수·manifest 확인이 필요하며,
+모든 JAR 소스가 그 commit에 들어 있다는 증거로 사용하지 않는다. 실행 출력에는 HEAD/dirty 여부,
+JAR·Dockerfile·test config 해시, 실제 base/생성 이미지 ID와 플랫폼을 남긴다.
+
+`MATE_BACKEND_RUNTIME_TESTS`가 미설정 또는 정확히 `0`일 때만 두 건을 skip하며 Backend 입력을 조회하지 않는다.
+정확히 `1`이면 Docker 플래그도 `1`이어야 한다. 요청했는데 필수 입력이 없거나 형식·revision·checksum·파일·
+application stage·로컬 base의 linux/amd64 조건이 맞지 않으면 실패한다. 빈 값이나 다른 opt-in 값도 실패한다.
+sibling checkout이나 기존 로컬 태그로 대신하지 않는다.
+
+fixture는 UUID 임시 태그와 JAR/application-stage 최소 컨텍스트로 `--pull=false --network=none` 빌드만 한다.
+base ID의 빌드 전후 일치를 확인하고, 생성 이미지의 플랫폼·Java entrypoint를 검사한다.
+실제 컨테이너는 기존 `--pull never`, 격리 네트워크, read-only·UID·init·자원 제한을 유지한다.
+JVM 검사용 `postgres:16-alpine`도 로컬에 준비돼 있어야 한다. Gradle·이미지 pull·runtime-base 빌드는 이 fixture가 수행하지 않는다.
+
+별도 TEST는 **2 passed / 0 skipped / 0 setup error**, 실제 입력과 원본 JAR 불변, UUID 컨테이너·임시 이미지 잔여 0을
+기록해야 한다. §18–20의 기존 실물 성공은 이전 fixture 실행의 증거이며, 이번 명시 입력 방식의 독립 재검증 결과는
+후속 계획 기록으로 구분한다. 이 검사는 probe의 stdin/EOF·시간 제한과 실제 JVM/init 종료를 확인하며,
+운영 SSM/DB의 safe/busy 집계나 전체 운영 배포를 검증하지 않는다.

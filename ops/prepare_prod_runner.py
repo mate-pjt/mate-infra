@@ -28,6 +28,11 @@ INSTALLED_OPS = Path("/opt/mate/ops")
 SOURCE_OPS = Path(__file__).resolve().parent
 DEPENDENCIES = (
     "deploy.py",
+    "backend_maintenance.py",
+    "deploy_pipelines.py",
+    "airflow_runtime/close_admission.sql",
+    "airflow_runtime/open_admission.sql",
+    "airflow_runtime/readiness.py",
     "compose/backend.yaml",
     "compose/backend-test.yaml",
     "runtime/logback-spring.xml",

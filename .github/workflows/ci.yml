@@ -26,9 +26,12 @@ jobs:
       - name: Check formatting
         run: uv run ruff format --check __main__.py mate_infra ops tests
       # AWS·RDS·Parameter Store·운영 비밀값 없이 검증한다.
-      - run: uv run pytest -q
+      # Backend 실물 2건은 별도 승인 산출물로 실행한다. 기본 Docker 검증은 유지한다.
+      - name: Test infrastructure with Docker (excludes 2 Backend artifact integration tests)
+        run: uv run pytest -q -rs
         env:
           MATE_DOCKER_TESTS: "1"
+          MATE_BACKEND_RUNTIME_TESTS: "0"
       - run: git diff --check
       - name: Build runtime base and verify Java and Roles Anywhere helper
         run: |

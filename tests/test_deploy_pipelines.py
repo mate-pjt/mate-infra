@@ -416,7 +416,15 @@ def metadata_pg():
 def test_postgres_gate_busy_null_and_deferred_are_fail_closed(metadata_pg):
     sql, _ = metadata_pg
     gate = (ROOT / "ops/airflow_runtime/close_admission.sql").read_text()
-    for state in ("'running'", "'queued'", "'deferred'", "'up_for_reschedule'", "NULL"):
+    for state in (
+        "'running'",
+        "'queued'",
+        "'deferred'",
+        "'up_for_retry'",
+        "'up_for_reschedule'",
+        "'unknown'",
+        "NULL",
+    ):
         sql(f"INSERT INTO task_instance VALUES (1,{state});")
         assert sql(gate, check=False).returncode != 0
         assert (
@@ -467,7 +475,10 @@ def test_postgres_gate_rechecks_transaction_race(metadata_pg):
     )
 
 
-def test_gate_accepts_real_airflow_321_metadata_and_idempotent_migration(metadata_pg):
+@pytest.mark.parametrize("unpaused_due", [False, True])
+def test_real_airflow_321_gate_migration_and_due_crash_regression(
+    metadata_pg, unpaused_due, tmp_path
+):
     sql, args = metadata_pg
     sql("DROP TABLE public.task_instance, public.dag_run;")
     sql(
@@ -543,7 +554,6 @@ def test_gate_accepts_real_airflow_321_metadata_and_idempotent_migration(metadat
             launch = [
                 "docker",
                 "run",
-                "--rm",
                 "-d",
                 "--name",
                 name,
@@ -589,7 +599,753 @@ def test_gate_accepts_real_airflow_321_metadata_and_idempotent_migration(metadat
         assert sql("SELECT count(*) FROM public.dag_run;").stdout.strip() == "0"
         assert sql("SELECT count(*) FROM public.import_error;").stdout.strip() == "0"
         assert sql(deploy.GATE_SQL).stdout.strip() == "2"
+        if unpaused_due:
+            # Establish an originally unpaused scheduled DAG before installing
+            # the gate, then let its next schedule become due under the full gate.
+            # All services share network-none: this cannot reach external APIs.
+            sql((ROOT / "ops/airflow_runtime/open_admission.sql").read_text())
+            selected = sql(
+                "SELECT dag_id FROM public.dag WHERE next_dagrun IS NOT NULL ORDER BY dag_id LIMIT 1;"
+            ).stdout.strip()
+            assert selected
+            literal = selected.replace("'", "''")
+            sql(
+                "UPDATE public.dag SET is_paused=false, next_dagrun_create_after=now()+interval '5 seconds' WHERE dag_id='"
+                + literal
+                + "';"
+            )
+            sql(gate)
+            deadline = time.monotonic() + 40
+            while time.monotonic() < deadline:
+                # Let repeated due scheduling attempts exercise the real
+                # scheduler's transaction rollback and heartbeat behavior.
+                time.sleep(2)
+                assert sql(deploy.BUSY_SQL).stdout.strip() == "0"
+            result = subprocess.run(
+                ["docker", "exec", "-i", started[0], "python", "-"],
+                input=(ROOT / "ops/airflow_runtime/readiness.py").read_text(),
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            if result.returncode:
+                diagnostic = subprocess.run(
+                    [
+                        "docker",
+                        "exec",
+                        started[0],
+                        "python",
+                        "-c",
+                        "from urllib.request import urlopen; print(urlopen('http://127.0.0.1:8080/api/v2/monitor/health').read().decode())",
+                    ],
+                    text=True,
+                    capture_output=True,
+                    timeout=15,
+                )
+                print("isolated full-gate health:", diagnostic.stdout)
+                for name in started:
+                    status = subprocess.run(
+                        ["docker", "inspect", "--format", "{{json .State}}", name],
+                        text=True,
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    state = json.loads(status.stdout) if status.returncode == 0 else {}
+                    print(
+                        "fixture process:",
+                        name.rsplit("-", 1)[-1],
+                        {
+                            key: state.get(key)
+                            for key in ("Status", "Running", "ExitCode", "OOMKilled")
+                        },
+                    )
+                logs = subprocess.run(
+                    ["docker", "logs", "--tail", "45", started[1]],
+                    text=True,
+                    capture_output=True,
+                    timeout=15,
+                )
+                log = logs.stdout + logs.stderr
+                print(
+                    "isolated scheduler markers:",
+                    {
+                        marker: marker in log
+                        for marker in (
+                            "Airflow deployment admission is closed",
+                            "PendingRollbackError",
+                            "InternalError",
+                            "ObjectNotInPrerequisiteState",
+                            "TriggerException",
+                        )
+                    },
+                )
+            # Historical failure is an explicit negative regression. A scheduler
+            # crash is never accepted as the coordinator's owned normal shutdown.
+            assert result.returncode != 0
+            state = json.loads(
+                subprocess.check_output(
+                    ["docker", "inspect", "--format", "{{json .State}}", started[1]],
+                    text=True,
+                )
+            )
+            assert state["Status"] == "exited" and not state["Running"]
+            assert state["ExitCode"] == 1 and not state["OOMKilled"]
+            assert "Airflow deployment admission is closed" in log
+            assert "PendingRollbackError" in log
+            from types import SimpleNamespace
+
+            from ops import backend_maintenance as maintenance
+            from ops import deploy as backend
+
+            helper = SimpleNamespace(
+                **{key: value for key, value in vars(backend).items() if not key.startswith("__")}
+            )
+            helper.DOCKER = [
+                "docker",
+                "--host",
+                "unix://" + str(Path.home() / ".orbstack/run/docker.sock"),
+            ]
+            host = maintenance.Production(backend.Deployment("prod", tmp_path), helper)
+            crashed = host.inspect(started[1])
+            with pytest.raises(RuntimeError, match="Scheduler exited"):
+                host.scheduler_execution(crashed, crashed["restart"], running=True)
+            host.journal.value = {"schema": 1, "phase": "admission-closed"}
+            with pytest.raises(RuntimeError, match="Owned scheduler shutdown receipt required"):
+                host.stopped_scheduler()
+            assert (
+                sql(
+                    "SELECT is_paused FROM public.dag WHERE dag_id='" + literal + "';"
+                ).stdout.strip()
+                == "f"
+            )
     finally:
         for name in started:
             subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=20)
-    sql((ROOT / "ops/airflow_runtime/open_admission.sql").read_text())
+    if not unpaused_due:
+        sql((ROOT / "ops/airflow_runtime/open_admission.sql").read_text())
+
+
+def test_backend_gate_owns_exact_transaction_identity_and_preserves_foreign_reinstall(
+    metadata_pg, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from ops import backend_maintenance as maintenance
+
+    sql, args = metadata_pg
+    gate = object.__new__(maintenance.PipelineGate)
+    gate.root = ROOT
+    gate.module = deploy
+    gate.runtime = SimpleNamespace(sql=lambda text: sql(text).stdout.strip())
+    gate.guarded = {"phase": "backend-maintenance", "backend_operation": "fixture"}
+    gate.record = lambda: gate.guarded
+    original_run = subprocess.run
+
+    def execute(command, **kwargs):
+        # This is the one production Docker exec seam. All SQL goes to the
+        # UUID network-none fixture, never a production container or endpoint.
+        assert command[: len(deploy.DOCKER)] == deploy.DOCKER
+        assert command[len(deploy.DOCKER) : len(deploy.DOCKER) + 3] == [
+            "exec",
+            "-i",
+            "mate-pipelines-metadata",
+        ]
+        return original_run(args, **kwargs)
+
+    original = gate.identity()
+    assert original == {"triggers": [], "function": None}
+    with monkeypatch.context() as patch:
+        patch.setattr(maintenance.subprocess, "run", execute)
+        # Avoid re-entering the patched process function from read-only queries.
+        gate.runtime.sql = lambda text: original_run(
+            args, input=text, capture_output=True, text=True, check=True, timeout=15
+        ).stdout.strip()
+        owned, changed = gate.close(original)
+        assert changed and maintenance.validate_gate(owned) == owned
+        assert gate.close(owned) == (owned, False)
+    gate.runtime.sql = lambda text: sql(text).stdout.strip()
+    sql((ROOT / "ops/airflow_runtime/close_admission.sql").read_text())
+    assert gate.identity() != owned
+    with pytest.raises(RuntimeError, match="ownership lost"):
+        gate.open_owned(owned)
+    replacement = gate.identity()
+    gate.open_owned(replacement)
+    assert gate.identity() == replacement | {"triggers": []}
+
+
+@pytest.mark.parametrize("retained_function", [False, True])
+def test_backend_gate_foreign_close_between_precheck_and_lock_is_preserved(
+    metadata_pg, monkeypatch, retained_function
+):
+    """Two real PG sessions, deterministically ordered across the precheck gap."""
+    from types import SimpleNamespace
+
+    from ops import backend_maintenance as maintenance
+
+    _, args = metadata_pg
+    run = subprocess.run
+
+    def sql(statement, check=True):
+        return run(args, input=statement, capture_output=True, text=True, check=check, timeout=15)
+
+    close_sql = (ROOT / "ops/airflow_runtime/close_admission.sql").read_text()
+    if retained_function:
+        sql(close_sql)
+        sql((ROOT / "ops/airflow_runtime/open_admission.sql").read_text())
+    gate = object.__new__(maintenance.PipelineGate)
+    gate.root, gate.module = ROOT, deploy
+    gate.runtime = SimpleNamespace(sql=lambda statement: sql(statement).stdout.strip())
+    gate.guarded = {"phase": "backend-maintenance", "backend_operation": "fixture"}
+    gate.record = lambda: gate.guarded
+    original = gate.identity()
+    assert not original["triggers"]
+    assert (original["function"] is not None) == retained_function
+    foreign = None
+    submissions = []
+
+    def execute(command, **kwargs):
+        nonlocal foreign
+        assert command[: len(deploy.DOCKER)] == deploy.DOCKER
+        assert command[len(deploy.DOCKER) : len(deploy.DOCKER) + 3] == [
+            "exec",
+            "-i",
+            "mate-pipelines-metadata",
+        ]
+        submissions.append(kwargs["input"])
+        # close() has already compared original outside its transaction. A
+        # separate session closes and commits before the coordinator can lock.
+        sql(close_sql)
+        foreign = gate.identity()
+        assert foreign["triggers"] and foreign != original
+        return run(args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(maintenance.subprocess, "run", execute)
+        with pytest.raises(RuntimeError, match="Admission close outcome unknown"):
+            gate.close(original)
+    assert len(submissions) == 1
+    assert gate.identity() == foreign
+    assert sql("INSERT INTO public.dag_run VALUES (1,'queued');", check=False).returncode != 0
+    assert (
+        sql("INSERT INTO public.task_instance VALUES (1,'running');", check=False).returncode != 0
+    )
+    assert gate.record() == {"phase": "backend-maintenance", "backend_operation": "fixture"}
+
+
+def test_backend_gate_busy_race_is_proven_rollback_only(metadata_pg, monkeypatch):
+    from types import SimpleNamespace
+
+    from ops import backend_maintenance as maintenance
+
+    sql, args = metadata_pg
+    gate = object.__new__(maintenance.PipelineGate)
+    gate.root, gate.module = ROOT, deploy
+    gate.runtime = SimpleNamespace(sql=lambda text: sql(text).stdout.strip())
+    gate.guarded = {"phase": "backend-maintenance"}
+    gate.record = lambda: gate.guarded
+    original = gate.identity()
+    sql("INSERT INTO dag_run VALUES (1,'queued');")
+    run = subprocess.run
+
+    def execute(command, **kwargs):
+        assert "mate-pipelines-metadata" in command
+        return run(args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(maintenance.subprocess, "run", execute)
+        gate.runtime.sql = lambda text: run(
+            args, input=text, capture_output=True, text=True, check=True, timeout=15
+        ).stdout.strip()
+        assert gate.close(original) == (None, False)
+        assert gate.identity() == original
+
+
+SHIPPING_PIPELINES = "ghcr.io/mate-pjt/mate-pipelines@sha256:37d03f717abc2049580f34ea99600a11d2f3e1bfd56a9c622c454b81c88b1329"
+
+
+@pytest.fixture
+def shipping_airflow(metadata_pg, tmp_path):
+    """Shipping amd64 runtime, real init/spawn/tmpfs; only DAG/workload inputs are synthetic."""
+    from types import SimpleNamespace
+
+    from ops import backend_maintenance as maintenance
+    from ops import deploy as backend
+
+    sql, psql = metadata_pg
+    namespace = psql[3]
+    image_info = json.loads(
+        subprocess.check_output(["docker", "image", "inspect", SHIPPING_PIPELINES], text=True)
+    )[0]
+    assert (image_info["Os"], image_info["Architecture"]) == ("linux", "amd64")
+    assert image_info["Config"]["Entrypoint"] == [
+        "/usr/bin/dumb-init",
+        "--",
+        "python",
+        "/opt/mate/ops/runtime/entrypoint.py",
+    ]
+    environment = {
+        "AIRFLOW_HOME": "/opt/airflow",
+        "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN": "postgresql+psycopg2://mate_airflow:fixture@127.0.0.1/mate_airflow",
+        "AIRFLOW__CORE__FERNET_KEY": secrets()["fernet_key"],
+        "AIRFLOW__API_AUTH__JWT_SECRET": "j" * 32,
+        "AIRFLOW__API__SECRET_KEY": "s" * 32,
+        "AIRFLOW__CORE__AUTH_MANAGER": "airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager",
+        "AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS": "false",
+        "AIRFLOW__CORE__EXECUTOR": "LocalExecutor",
+        # Limit only local fixture fan-out: shipping init/spawn/runtime code is unchanged.
+        # The 32-worker default saturated this 8 GiB arm64 host under amd64 emulation.
+        "AIRFLOW__CORE__PARALLELISM": "2",
+        "AIRFLOW__CORE__LOAD_EXAMPLES": "false",
+        "AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION": "true",
+        "AIRFLOW__CORE__EXECUTION_API_SERVER_URL": "http://127.0.0.1:8080/execution/",
+        "AIRFLOW__API_AUTH__JWT_EXPIRATION_TIME": "3600",
+        "MATE_BACKEND_BASE_URL": "http://127.0.0.1:18250",
+        "MATE_BACKEND_INGESTION_TOKEN": "fixture-not-a-token",
+        "NARA_SERVICE_KEY": "fixture-not-a-key",
+    }
+    logs = tmp_path / "logs"
+    logs.mkdir(mode=0o777)
+    logs.chmod(0o777)
+    sql(
+        "DROP TABLE public.task_instance, public.dag_run; CREATE ROLE mate_airflow LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'fixture'; ALTER SCHEMA public OWNER TO mate_airflow; GRANT CONNECT,TEMPORARY ON DATABASE mate_airflow TO mate_airflow;"
+    )
+    extract = namespace + "-extract"
+    dags = tmp_path / "dags"
+    dags.mkdir()
+    subprocess.run(
+        ["docker", "create", "--name", extract, "--pull", "never", SHIPPING_PIPELINES],
+        check=True,
+        capture_output=True,
+    )
+    try:
+        subprocess.run(
+            ["docker", "cp", extract + ":/opt/mate/dags/.", str(dags)],
+            check=True,
+            capture_output=True,
+        )
+    finally:
+        subprocess.run(["docker", "rm", extract], check=True, capture_output=True)
+    dags.chmod(0o755)
+    (dags / "mat269_fixture.py").write_text("""from airflow.sdk import DAG, task
+import pendulum
+with DAG(dag_id="mat269_fixture", start_date=pendulum.datetime(2026,1,1,tz="UTC"), schedule="* * * * *", catchup=False, is_paused_upon_creation=True):
+    @task
+    def observe():
+        import time
+        from urllib.request import urlopen
+        time.sleep(2)
+        value=urlopen("http://127.0.0.1:18250/",timeout=5).read().decode()
+        with open("/opt/airflow/logs/mat269-observed", "a") as output:
+            output.write(value+"\\n")
+    observe()
+""")
+    common = [
+        "docker",
+        "run",
+        "--pull",
+        "never",
+        "--network",
+        "container:" + namespace,
+        "--user",
+        "50000:0",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--tmpfs",
+        "/tmp:rw,nosuid,size=512m,mode=1777",
+        "--tmpfs",
+        "/opt/airflow:rw,nosuid,size=64m,uid=50000,gid=0",
+        "--mount",
+        f"type=bind,src={logs},dst=/opt/airflow/logs",
+        "--mount",
+        f"type=bind,src={dags},dst=/opt/mate/dags,readonly",
+    ]
+    for key, value in environment.items():
+        common.extend(["-e", key + "=" + value])
+    started = {}
+
+    def run(*args, **kwargs):
+        return subprocess.run(
+            ["docker", *args], check=True, capture_output=True, text=True, timeout=30, **kwargs
+        ).stdout
+
+    def wait(predicate, seconds=120):
+        deadline = time.monotonic() + seconds
+        while not predicate():
+            if time.monotonic() > deadline:
+                pytest.fail("Shipping fixture condition timed out")
+            time.sleep(1)
+
+    root = tmp_path / "host"
+    (root / "state").mkdir(parents=True)
+    scripts = root / "ops/airflow_runtime"
+    scripts.mkdir(parents=True)
+    for name in ("readiness.py", "close_admission.sql", "open_admission.sql"):
+        (scripts / name).write_bytes((ROOT / "ops/airflow_runtime" / name).read_bytes())
+    helpers = SimpleNamespace(
+        **{key: value for key, value in vars(backend).items() if not key.startswith("__")}
+    )
+    helpers.DOCKER = [
+        "docker",
+        "--host",
+        "unix://" + str(Path.home() / ".orbstack/run/docker.sock"),
+    ]
+    helpers.root_path = lambda *a, **k: None
+    host = maintenance.Production(backend.Deployment("prod", root), helpers)
+    gate = object.__new__(maintenance.PipelineGate)
+    gate.root, gate.helper, gate.journal = root, helpers, host.journal
+    gate.original = {"phase": "ready", "image": SHIPPING_PIPELINES, "admission_closed": False}
+    gate.guarded = {"phase": "backend-maintenance", "backend_operation": "fixture"}
+    gate.record = lambda: gate.guarded
+    gate.runtime = SimpleNamespace(sql=lambda text: sql(text).stdout.strip())
+    gate.module = SimpleNamespace(BUSY_SQL=deploy.BUSY_SQL, DOCKER=["docker"])
+    gate.timeout = host.timeout
+
+    def inventory(g, expected=None):
+        result = {
+            key: host.inspect(identifier)
+            for key, identifier in started.items()
+            if key in {"api", "scheduler", "processor"}
+        }
+        for key in ("api", "processor"):
+            assert result[key]["running"] and not result[key]["restarting"]
+        if expected:
+            assert {key: value["id"] for key, value in result.items()} == expected
+        assert sql("SELECT 1;").stdout.strip() == "1"
+        return result
+
+    host.pipeline_inventory = inventory
+    # Fixed SQL is still the production SQL; only its exact container destination is replaced.
+    command = host.command
+
+    def fixture_command(*args, **kwargs):
+        args = list(args)
+        if args[:3] == ["exec", "-i", "mate-pipelines-metadata"]:
+            args[2] = namespace
+        return command(*args, **kwargs)
+
+    host.command = fixture_command
+    gate.command = host.command
+    try:
+        subprocess.run(
+            [*common, "--rm", SHIPPING_PIPELINES, "db", "migrate"],
+            check=True,
+            capture_output=True,
+            timeout=120,
+        )
+        subprocess.run(
+            [*common, "--rm", SHIPPING_PIPELINES, "pools", "set", "nara_api", "4", "fixture"],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        (logs / "writer").write_text("old")
+        backend_script = "from http.server import BaseHTTPRequestHandler,HTTPServer\nfrom pathlib import Path\nclass H(BaseHTTPRequestHandler):\n def do_GET(self):\n  body=Path('/logs/writer').read_bytes();self.send_response(200);self.end_headers();self.wfile.write(body)\n def log_message(self,*args):pass\nHTTPServer(('127.0.0.1',18250),H).serve_forever()"
+        started["fixture-backend"] = run(
+            "run",
+            "-d",
+            "--name",
+            namespace + "-backend",
+            "--pull",
+            "never",
+            "--network",
+            "container:" + namespace,
+            "--mount",
+            f"type=bind,src={logs},dst=/logs,readonly",
+            "python:3.14-alpine",
+            "python",
+            "-c",
+            backend_script,
+        ).strip()
+        for key, role in (
+            ("api", "api-server"),
+            ("scheduler", "scheduler"),
+            ("processor", "dag-processor"),
+        ):
+            extra = (
+                ["-e", "MATE_AIRFLOW_LOCAL_EXECUTOR_START_METHOD=spawn"]
+                if key == "scheduler"
+                else []
+            )
+            started[key] = subprocess.check_output(
+                [
+                    *common,
+                    "-d",
+                    "--name",
+                    namespace + "-" + key,
+                    "--restart",
+                    "unless-stopped",
+                    *extra,
+                    SHIPPING_PIPELINES,
+                    role,
+                ],
+                text=True,
+            ).strip()
+        ids = {key: value for key, value in started.items() if key != "fixture-backend"}
+
+        def ready():
+            try:
+                host.pipeline_ready(gate, ids)
+                return sql("SELECT count(*) FROM public.dag;").stdout.strip() == "11"
+            except RuntimeError:
+                return False
+
+        wait(ready, 180)
+        yield SimpleNamespace(
+            host=host,
+            gate=gate,
+            sql=sql,
+            ids=ids,
+            wait=wait,
+            logs=logs,
+            run=run,
+            image_info=image_info,
+            environment=environment,
+            root=root,
+        )
+    finally:
+        for identifier in started.values():
+            subprocess.run(["docker", "rm", "-f", identifier], capture_output=True, timeout=30)
+
+
+def test_shipping_scheduler_owned_stop_start_after_real_spawn_task(shipping_airflow):
+    from ops import backend_maintenance as maintenance
+
+    f = shipping_airflow
+    p, gate = f.host, f.gate
+    f.sql(
+        "UPDATE public.dag SET is_paused=false, next_dagrun_create_after=now() WHERE dag_id='mat269_fixture';"
+    )
+    f.wait(
+        lambda: (
+            int(
+                f.sql(
+                    "SELECT count(*) FROM public.dag_run WHERE dag_id='mat269_fixture' AND state='success';"
+                ).stdout.strip()
+            )
+            >= 1
+        ),
+        180,
+    )
+    assert set((f.logs / "mat269-observed").read_text().splitlines()) == {"old"}
+    f.wait(lambda: not gate.busy())
+    # Keep a future schedule unpaused. It becomes due while the exact scheduler is stopped.
+    f.sql(
+        "UPDATE public.dag SET next_dagrun_create_after=now()+interval '120 seconds' WHERE dag_id='mat269_fixture';"
+    )
+    pauses = gate.pauses()
+    original = p.scheduler_snapshot(f.ids["scheduler"])
+    p.journal.write("preflight-intent", scheduler_before=original, owned_pauses=[])
+    # Execute the same close SQL in this UUID fixture, then capture the same catalog identity.
+    f.sql((ROOT / "ops/airflow_runtime/close_admission.sql").read_text())
+    owned = gate.identity()
+    p.stop_scheduler(gate, original, owned)
+    p.pipeline_quiescent(gate, f.ids, owned)
+    assert p.inspect(original["id"])["exit_code"] == 0
+    marker = (f.logs / "mat269-observed").read_text()
+    f.sql("UPDATE public.dag SET next_dagrun_create_after=now() WHERE dag_id='mat269_fixture';")
+    time.sleep(5)
+    assert not gate.busy() and (f.logs / "mat269-observed").read_text() == marker
+    assert gate.pauses() == pauses
+    (f.logs / "writer").write_text("new")
+    p.journal.write("restoring-admission")
+    gate.open_owned(owned)
+    restored = owned | {"triggers": []}
+    p.restart_scheduler(gate, f.ids, restored, original)
+    with p.stage(120):
+        p.restore_scheduler_policy(gate, f.ids, original)
+    p.pipeline_ready(gate, f.ids)
+    final = p.inspect(original["id"])
+    assert final["id"] == original["id"] and final["image_id"] == original["image_id"]
+    assert final["started_at"] != original["started_at"]
+    assert final["restart"] == original["restart"]
+    assert (
+        p.journal.read()["scheduler_heartbeat_ready"]["heartbeat"]
+        > p.journal.read()["scheduler_heartbeat_first"]["heartbeat"]
+    )
+    assert p.journal.read()["scheduler_heartbeat_first"]["heartbeat"] > maintenance.instant(
+        final["started_at"]
+    )
+    old_lines = len(marker.splitlines())
+    f.wait(lambda: len((f.logs / "mat269-observed").read_text().splitlines()) > old_lines, 90)
+    assert set((f.logs / "mat269-observed").read_text().splitlines()[old_lines:]) == {"new"}
+    assert gate.pauses() == pauses
+
+
+def test_shipping_scheduler_historical_restart_count_resets_and_new_restart_is_rejected(
+    shipping_airflow,
+):
+    """Real daemon restart history; TERM is sent inside this UUID fixture only."""
+    from ops import backend_maintenance as maintenance
+
+    f = shipping_airflow
+    p, gate = f.host, f.gate
+    identifier = f.ids["scheduler"]
+    initial = p.scheduler_snapshot(identifier)
+    pauses = gate.pauses()
+    assert pauses and all(pauses.values()) and not gate.busy()
+
+    def self_term():
+        # Unlike Docker kill/stop, a process-originated TERM does not mark the
+        # container manually stopped. unless-stopped can record a real restart.
+        subprocess.run(
+            [
+                "docker",
+                "exec",
+                identifier,
+                "python",
+                "-c",
+                "import os,signal;os.kill(1,signal.SIGTERM)",
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+
+    self_term()
+
+    def recovered():
+        try:
+            execution = p.scheduler_snapshot(identifier)
+            if execution["restart_count"] <= initial["restart_count"]:
+                return False
+            heartbeat = p.scheduler_heartbeat(gate, execution)
+            if heartbeat is None or heartbeat["heartbeat"] <= maintenance.instant(
+                execution["started_at"]
+            ):
+                return False
+            p.pipeline_ready(gate, f.ids)
+            return True
+        except RuntimeError:
+            return False
+
+    f.wait(recovered, 180)
+    original = p.scheduler_snapshot(identifier)
+    assert original["restart_count"] > 0 and original["id"] == initial["id"]
+    assert original["started_at"] != initial["started_at"] and not gate.busy()
+    p.journal.write("preflight-intent", scheduler_before=original, owned_pauses=[])
+    f.sql((ROOT / "ops/airflow_runtime/close_admission.sql").read_text())
+    owned = gate.identity()
+    p.stop_scheduler(gate, original, owned)
+    p.pipeline_quiescent(gate, f.ids, owned)
+    stopped = p.journal.read()["scheduler_stopped_owned"]
+    assert stopped["restart_count"] == original["restart_count"] and stopped["exit_code"] == 0
+    p.journal.write("restoring-admission")
+    gate.open_owned(owned)
+    p.restart_scheduler(gate, f.ids, owned | {"triggers": []}, original)
+    with p.stage(120):
+        p.restore_scheduler_policy(gate, f.ids, original)
+    restarted = p.inspect(identifier)
+    assert restarted["id"] == original["id"] and restarted["image_id"] == original["image_id"]
+    assert restarted["restart_count"] == 0 and restarted["started_at"] != original["started_at"]
+    assert restarted["restart"] == original["restart"]
+    assert gate.pauses() == pauses and not gate.identity()["triggers"]
+
+    # A new spontaneous restart after the owned start must not be mistaken for
+    # the permitted historical-count reset, even if the same ID becomes healthy.
+    self_term()
+    f.wait(lambda: p.inspect(identifier)["restart_count"] > 0, 90)
+    with pytest.raises(RuntimeError, match="Scheduler execution"):
+        p.scheduler_execution(restarted, original["restart"], running=True)
+    print(
+        "Independent scheduler restart history:",
+        {
+            "historical": original["restart_count"],
+            "owned_stop": stopped["restart_count"],
+            "owned_start": restarted["restart_count"],
+            "later_restart": p.inspect(identifier)["restart_count"],
+        },
+    )
+
+
+def test_shipping_scheduler_restores_original_closed_all_paused(shipping_airflow):
+    f = shipping_airflow
+    p, gate = f.host, f.gate
+    pauses = gate.pauses()
+    assert pauses and all(pauses.values())
+    f.sql((ROOT / "ops/airflow_runtime/close_admission.sql").read_text())
+    owned = gate.identity()
+    original = p.scheduler_snapshot(f.ids["scheduler"])
+    config = json.loads(f.run("inspect", original["id"]))[0]
+    assert config["HostConfig"]["ReadonlyRootfs"] is True
+    assert config["Config"]["User"] == "50000:0"
+    assert set(config["HostConfig"]["Tmpfs"]) == {"/tmp", "/opt/airflow"}
+    f.run(
+        "exec",
+        original["id"],
+        "python",
+        "-c",
+        "from pathlib import Path;Path('/tmp/mat269-sentinel').touch();Path('/opt/airflow/mat269-sentinel').touch()",
+    )
+    p.journal.write("preflight-intent", scheduler_before=original, owned_pauses=[])
+    p.stop_scheduler(gate, original, owned)
+    p.pipeline_quiescent(gate, f.ids, owned)
+    with pytest.raises(subprocess.CalledProcessError):
+        f.run("top", original["id"])
+    p.restart_scheduler(gate, f.ids, owned, original)
+    with p.stage(120):
+        p.restore_scheduler_policy(gate, f.ids, original)
+    assert gate.identity() == owned and gate.pauses() == pauses
+    assert not gate.busy()
+    assert p.inspect(original["id"])["restart"] == original["restart"]
+    f.run(
+        "exec",
+        original["id"],
+        "python",
+        "-c",
+        "from pathlib import Path;assert not Path('/tmp/mat269-sentinel').exists();assert not Path('/opt/airflow/mat269-sentinel').exists()",
+    )
+
+
+def test_shipping_due_gate_crash_cannot_be_adopted_as_owned_shutdown(shipping_airflow):
+    f = shipping_airflow
+    p, gate = f.host, f.gate
+    original = p.scheduler_snapshot(f.ids["scheduler"])
+    p.journal.write("preflight-intent", scheduler_before=original, owned_pauses=[])
+    f.sql(
+        "UPDATE public.dag SET is_paused=false, next_dagrun_create_after=now()+interval '5 seconds' "
+        "WHERE dag_id='mat269_fixture';"
+    )
+    f.sql((ROOT / "ops/airflow_runtime/close_admission.sql").read_text())
+    owned = gate.identity()
+
+    def changed():
+        value = p.inspect(original["id"])
+        return (
+            not value["running"]
+            or value["restarting"]
+            or value["restart_count"] != original["restart_count"]
+        )
+
+    f.wait(changed, 60)
+    failed = p.inspect(original["id"])
+    logs = subprocess.run(
+        ["docker", "logs", original["id"]], capture_output=True, text=True, check=True, timeout=30
+    )
+    log = logs.stdout + logs.stderr
+    assert "Airflow deployment admission is closed" in log
+    assert "PendingRollbackError" in log
+    assert not failed["oom"]
+    assert failed["exit_code"] == 1 or failed["restart_count"] > original["restart_count"]
+    assert not gate.busy() and gate.pauses()["mat269_fixture"] is False
+    calls = []
+    command = p.command
+
+    def observed(*args, **kwargs):
+        calls.append(args[0])
+        return command(*args, **kwargs)
+
+    p.command = observed
+    with pytest.raises(RuntimeError, match="Scheduler"):
+        p.stop_scheduler(gate, original, owned)
+    assert not ({"update", "kill", "start"} & set(calls))
+    assert "scheduler_stopped_owned" not in p.journal.read()
+    print(
+        "Shipping due/full-gate rejection:",
+        {
+            "exit": failed["exit_code"],
+            "restart_count": failed["restart_count"],
+            "oom": failed["oom"],
+        },
+    )

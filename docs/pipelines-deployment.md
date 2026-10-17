@@ -318,3 +318,27 @@ processor가 모두 healthy가 되었으며 DAG 10개 모두 paused, DagRun 0개
 근거: [Airflow 3.2.1 건강 검사](https://airflow.apache.org/docs/apache-airflow/3.2.1/administration-and-deployment/logging-monitoring/check-health.html),
 [Airflow upgrade/backup 절차](https://airflow.apache.org/docs/apache-airflow/3.2.1/installation/upgrading.html),
 [Docker restart policy](https://docs.docker.com/engine/containers/start-containers-automatically/).
+
+## Backend maintenance와의 상호 배제 (MAT-269 작업본)
+
+Pipelines 자체 배포의 busy 즉시 보류 규칙은 유지한다. Backend maintenance만 검증 이미지
+준비 뒤 최대 600초 자연 idle을 기다리며 DAG pause는 쓰지 않는다. metadata의 기존 full
+gate SQL은 그대로 사용한다. Backend의 read-only probe 실행 전부터 `deployment.json`을
+동일 operation의 `backend-maintenance` non-ready fence로 기록하므로 Pipelines 배포와
+Backend auth 준비는 기존 non-ready 검사로 거절한다. 정상 완료/명확한 busy 보류에서만
+원본 전체 기록(backup/admission 포함)을 복원한다. lock 파일이나 journal 삭제는 복구 절차가 아니다.
+
+보완 전 full gate 아래 due DAG가 scheduler exit 1을 일으킨 실패는 계획서 §11과 음성 회귀에
+보존한다. 사용자 승인 후 Backend maintenance는 원자 gate 성공 다음에 scheduler 하나의
+restart를 끄고 TERM→exit 0을 확인한다. 소유한 정상 종료 receipt가 없으면 HTTP/old Backend를
+바꾸지 않는다. 정지 동안 API/processor/metadata와 closed+idle gate를 계속 확인한다.
+
+새 Backend 확인 후 소유 gate 해제→동일 scheduler ID 기동→새 StartedAt 이후 DB heartbeat
+생성·진전→전체 readiness→원래 restart 정책 복원 순서다. 원래 closed+모두 paused는 gate를
+닫힌 채로 보존하며 DAG pause는 쓰지 않는다. gate가 열리면 새 실행이 들어올 수 있으므로 이후
+실패에 자동 재차단/rollback을 하지 않는다. shipping 이미지의 실제 init/spawn/정상 TERM·같은 ID 복원,
+fresh heartbeat, tmpfs 소실 뒤 복원과 원래 closed 상태 보존을 격리 fixture에서 확인했다.
+amd64 이미지를 arm64 호스트에서 실행했으며 정상 작업 fixture의 parallelism은 2다. 기본 32-worker 실행은
+로컬 자원 경합으로 준비 단계에서 실패했으므로 운영 용량까지 검증했다고 보지 않는다.
+상세 실패·성공 결과는 계획서 §13 및 §18–20에 보존한다. 독립 TEST·REVIEW는 통과했으며,
+최초 운영 설치·epoch 채택·운영 전환은 별도 승인과 확인이 필요하다.

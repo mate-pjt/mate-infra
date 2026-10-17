@@ -110,3 +110,58 @@ def test_install_publishes_safe_files_with_permissive_umask(tmp_path, monkeypatc
     assert parent.stat().st_mode & 0o777 == 0o755
     assert parent.parent.stat().st_mode & 0o777 == 0o755
     assert list(parent.iterdir()) == [parent / "entry"]
+
+
+@pytest.fixture
+def guarded_installation(tmp_path, monkeypatch):
+    monkeypatch.setattr(install, "validate_path", lambda *a, **k: None)
+    monkeypatch.setattr(install.os, "fchown", lambda *a: None)
+    state, pipelines = tmp_path / "state", tmp_path / "pipelines"
+    state.mkdir()
+    pipelines.mkdir()
+    (state / "deploy.lock").touch(mode=0o600)
+    (pipelines / "deployment.lock").touch(mode=0o600)
+    return state, pipelines
+
+
+def test_install_locks_backend_before_pipeline_and_preserves_inodes(guarded_installation):
+    import fcntl
+
+    state, pipelines = guarded_installation
+    locks = [state / "deploy.lock", pipelines / "deployment.lock"]
+    inodes = [p.stat().st_ino for p in locks]
+    with install.installation_guard(state, pipelines):
+        for path in locks:
+            with path.open("r+") as contender:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert [p.stat().st_ino for p in locks] == inodes
+
+
+@pytest.mark.parametrize(
+    "journal,phase",
+    [("prod-maintenance.json", "old-term-intent"), ("ops-installation.json", "installing")],
+)
+def test_incomplete_operation_blocks_installation(guarded_installation, journal, phase):
+    import json
+
+    state, pipelines = guarded_installation
+    (state / journal).write_text(json.dumps({"phase": phase}))
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        with install.installation_guard(state, pipelines):
+            pytest.fail("must not publish")
+
+
+def test_install_failure_retains_both_fences_and_complete_restores_original(guarded_installation):
+    import json
+
+    state, pipelines = guarded_installation
+    original = {"phase": "ready", "image": "fixture", "backup": {"preserve": "all fields"}}
+    record = pipelines / "deployment.json"
+    record.write_text(json.dumps(original))
+    with pytest.raises(OSError):
+        with install.installation_guard(state, pipelines):
+            assert json.loads(record.read_text())["phase"] == "backend-tools-installing"
+            raise OSError("failed publication")
+    assert json.loads(record.read_text())["phase"] == "backend-tools-installing"
+    assert json.loads((state / "ops-installation.json").read_text())["pipelines_before"] == original
