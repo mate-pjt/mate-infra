@@ -352,8 +352,16 @@ def test_atomic_file_is_private_and_replaced(tmp_path):
 
 def test_test_deploy_never_loads_prod_policy_or_metadata(tmp_path, monkeypatch):
     instance = Deployment("test", tmp_path)
-    monkeypatch.setattr(module, "load_sibling", lambda *a: pytest.fail("no prod dependency"))
-    monkeypatch.setattr(instance, "rolling_deploy", lambda *a, **k: "DEPLOYED")
+    from types import SimpleNamespace
+
+    def dependency(root, name):
+        assert name == "backend_test_cutover.py"
+        return SimpleNamespace(TestCutover=lambda *a: SimpleNamespace(run=lambda image: "DEPLOYED"))
+
+    monkeypatch.setattr(module, "load_sibling", dependency)
+    monkeypatch.setattr(
+        instance, "rolling_deploy", lambda *a, **k: pytest.fail("no rolling fallback")
+    )
     assert instance.deploy(IMAGE) == "DEPLOYED"
 
 

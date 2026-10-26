@@ -42,7 +42,7 @@ def root_path(path: Path, *, directory=False, private=False) -> None:
 
 
 def load_sibling(root: Path, name: str):
-    if name not in {"backend_maintenance.py", "deploy_pipelines.py"}:
+    if name not in {"backend_maintenance.py", "deploy_pipelines.py", "backend_test_cutover.py"}:
         raise RuntimeError("Unknown deployment dependency.")
     path = root / "ops" / name
     root_path(path)
@@ -325,12 +325,8 @@ class Deployment:
         if self.environment == "prod":
             maintenance = load_sibling(self.root, "backend_maintenance.py")
             return maintenance.Production(self, sys.modules[__name__]).run(image)
-        return self.rolling_deploy(
-            image,
-            health_seconds=health_seconds,
-            drain_seconds=drain_seconds,
-            shutdown_seconds=shutdown_seconds,
-        )
+        cutover = load_sibling(self.root, "backend_test_cutover.py")
+        return cutover.TestCutover(self, sys.modules[__name__]).run(image)
 
     def rolling_deploy(
         self,
@@ -423,6 +419,10 @@ def main() -> None:
                 raise RuntimeError("Deployment tool installation is incomplete.")
         deploy = Deployment(args.environment)
         if args.finish_drain:
+            if args.environment == "test":
+                cutover = load_sibling(ROOT, "backend_test_cutover.py")
+                cutover.Journal(ROOT, sys.modules[__name__]).refuse_incomplete()
+                raise RuntimeError("Test finish-drain is not supported by the writer barrier.")
             if args.environment == "prod":
                 maintenance = load_sibling(ROOT, "backend_maintenance.py")
                 maintenance.Journal(ROOT, sys.modules[__name__]).refuse_incomplete()
