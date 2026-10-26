@@ -370,6 +370,35 @@ def test_missing_test_module_has_no_rolling_fallback(tmp_path, monkeypatch):
         deploy.Deployment("test", tmp_path).deploy(IMAGE)
 
 
+def wait_for_final_pg16(command, identifier, deadline):
+    # Official-image init uses a socket-only temporary server. TCP SELECT cannot
+    # accept that server, and this retries only a read, never setup DDL.
+    while True:
+        result = command(
+            "exec",
+            identifier,
+            "psql",
+            "-X",
+            "-w",
+            "-qAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "-c",
+            "SELECT 1",
+            check=False,
+        )
+        if result.returncode == 0 and result.stdout.strip() == "1" and not result.stderr:
+            return
+        assert time.monotonic() < deadline, "Final PG16 TCP readiness timed out"
+        time.sleep(0.2)
+
+
 @pytest.fixture(scope="module")
 def pg16():
     if (
@@ -383,9 +412,19 @@ def pg16():
     image = "postgres:16-bookworm@sha256:d81f7b51697014367236d07ec58b54153fc28f828b72bf247fe5c7487520bcb0"
 
     def command(*args, input=None, check=True):
-        return subprocess.run(
-            [docker, *args], input=input, capture_output=True, text=True, check=check, timeout=30
-        )
+        try:
+            return subprocess.run(
+                [docker, *args],
+                input=input,
+                capture_output=True,
+                text=True,
+                check=check,
+                timeout=30,
+            )
+        except subprocess.CalledProcessError as failure:
+            # Synthetic fixture only: keep a bounded connection diagnostic in CI.
+            failure.add_note("PG16 fixture stderr: " + (failure.stderr or "")[-1000:])
+            raise
 
     identifier = command(
         "run",
@@ -424,9 +463,7 @@ def pg16():
 
     try:
         deadline = time.monotonic() + 30
-        while command("exec", identifier, "pg_isready", "-U", "postgres", check=False).returncode:
-            assert time.monotonic() < deadline
-            time.sleep(0.2)
+        wait_for_final_pg16(command, identifier, deadline)
         sql(
             "CREATE ROLE mate_test_app LOGIN; CREATE DATABASE mate_test OWNER mate_test_app;",
             db="postgres",
@@ -744,32 +781,39 @@ def test_probe_command_exact_identity_sanitized_env_and_total_budget(harness, mo
     assert calls[0] == calls[-1] == "identity"
 
 
+# Approved base 1871c01d9b36c7435b23c569f522eb0de076d83c, extracted with Python 3.14.
+# Literal baselines retain the AST/byte checks in depth-1 CI; never derive expected
+# hashes from the checkout under test or silently skip when Git history is absent.
+PROD_METHOD_AST_SHA256 = {
+    "docker": "0514b7be5ed018d4c95bae8ecb939300306ac457a7b5877a4def680b4db2dd8b",
+    "compose": "ac9a03c814a8bcc01403db5f887388f71892fb9cb94943746373b562099af52d",
+    "switch": "fc1d0fcf452d887a0c2c1a63d20728d818775a8c43a8ee63c2a58878c8a63328",
+    "start": "f38dd55422463326d3293d12dad7b220fe6329aee156cd6315c0435d3c2d040c",
+    "retire": "9983d9fe2f6995af3fadff8614da584b8151bb82c910b8374f3cc580f6182144",
+    "rolling_deploy": "b2702dbe8dd1290c621ff145b8b5181037cbf248c7cce6f190de7f06c81360cc",
+}
+PROD_FILE_SHA256 = {
+    "backend_maintenance.py": "46a4984047eba703fb6a86884d36b51eb66112388c8d82e4aa67ef079bfcb230",
+    "deploy_prod.py": "b4824ad615959506434e40b412c160e00e19769a66af787c30aa291be5375231",
+    "deploy_pipelines.py": "0981328e293f10fb6f2e0262d55e46714e05167ab4a0e313b91841bc09cec850",
+    "install.py": "b050f142e3fda17201558bc9fc42416fd209a85758155fac9db877f50acbb4a3",
+}
+
+
 def test_prod_implementation_bodies_unchanged_from_base():
     import ast
 
-    base = subprocess.check_output(
-        ["git", "show", "1871c01d9b36c7435b23c569f522eb0de076d83c:ops/deploy.py"], text=True
-    )
-    current = Path(deploy.__file__).read_text()
-    before, after = ast.parse(base), ast.parse(current)
-    for method in ["docker", "compose", "switch", "start", "retire", "rolling_deploy"]:
-
-        def get(tree):
-            return next(
-                n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == method
-            )
-
-        assert ast.dump(get(before)) == ast.dump(get(after))
-    for filename in [
-        "backend_maintenance.py",
-        "deploy_prod.py",
-        "deploy_pipelines.py",
-        "install.py",
-    ]:
-        original = subprocess.check_output(
-            ["git", "show", f"1871c01d9b36c7435b23c569f522eb0de076d83c:ops/{filename}"]
-        )
-        assert (Path(deploy.__file__).parent / filename).read_bytes() == original
+    tree = ast.parse(Path(deploy.__file__).read_text())
+    for method, expected in PROD_METHOD_AST_SHA256.items():
+        definitions = [
+            n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == method
+        ]
+        assert len(definitions) == 1
+        actual = hashlib.sha256(ast.dump(definitions[0]).encode()).hexdigest()
+        assert actual == expected, f"Approved production method changed: {method}"
+    for filename, expected in PROD_FILE_SHA256.items():
+        actual = hashlib.sha256((Path(deploy.__file__).parent / filename).read_bytes()).hexdigest()
+        assert actual == expected, f"Approved production file changed: {filename}"
 
 
 @pytest.mark.parametrize("failure", [None, "backend_test_cutover.py", "deploy.py"])
@@ -1168,3 +1212,181 @@ def test_pg16_generic_opt_in_command_failure_is_not_a_skip(monkeypatch, reason):
     monkeypatch.setattr(subprocess, "run", unavailable)
     with pytest.raises(subprocess.CalledProcessError):
         next(pg16.__wrapped__())
+
+
+def test_pg16_initial_socket_ready_is_not_final_server(tmp_path):
+    if (
+        os.environ.get("MATE_DOCKER_TESTS") != "1"
+        and os.environ.get("MATE_TEST_WRITER_PG16") != "1"
+    ):
+        pytest.skip("PG16 startup reproduction requires Docker opt-in")
+    docker = shutil.which("docker")
+    assert docker, "Required Docker missing"
+    init = tmp_path / "hold-init.sh"
+    init.write_text(
+        "touch /tmp/mat276-init-ready\nwhile [ ! -f /tmp/mat276-init-release ]; do sleep 0.1; done\n"
+    )
+    init.chmod(0o644)
+    name = "mat276-init-race-" + uuid.uuid4().hex[:10]
+    image = "postgres:16-bookworm@sha256:d81f7b51697014367236d07ec58b54153fc28f828b72bf247fe5c7487520bcb0"
+
+    def command(*args, check=True):
+        return subprocess.run(
+            [docker, *args], capture_output=True, text=True, check=check, timeout=30
+        )
+
+    identifier = command(
+        "run",
+        "--detach",
+        "--name",
+        name,
+        "--label",
+        "mate.fixture=mat276",
+        "--env",
+        "POSTGRES_HOST_AUTH_METHOD=trust",
+        "--mount",
+        f"type=bind,src={init},dst=/docker-entrypoint-initdb.d/01-hold.sh,readonly",
+        image,
+    ).stdout.strip()
+    client = None
+    try:
+        deadline = time.monotonic() + 30
+        while command(
+            "exec", identifier, "test", "-f", "/tmp/mat276-init-ready", check=False
+        ).returncode:
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+        # The former readiness condition succeeds while the final server does not exist.
+        assert command("exec", identifier, "pg_isready", "-U", "postgres").returncode == 0
+        tcp = command(
+            "exec",
+            identifier,
+            "psql",
+            "-X",
+            "-w",
+            "-qAt",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "-c",
+            "SELECT 1",
+            check=False,
+        )
+        assert tcp.returncode == 2 and "Connection refused" in tcp.stderr
+        client = subprocess.Popen(
+            [
+                docker,
+                "exec",
+                identifier,
+                "psql",
+                "-X",
+                "-w",
+                "-qAt",
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+                "-c",
+                "SELECT pg_sleep(30)",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 10
+        while (
+            command(
+                "exec",
+                identifier,
+                "psql",
+                "-X",
+                "-qAt",
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+                "-c",
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event='PgSleep'",
+            ).stdout.strip()
+            != "1"
+        ):
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+        command("exec", identifier, "touch", "/tmp/mat276-init-release")
+        _, stderr = client.communicate(timeout=15)
+        assert client.returncode == 2 and "administrator command" in stderr
+        wait_for_final_pg16(command, identifier, time.monotonic() + 30)
+        # Setup DDL is issued exactly once, only after the final-server read succeeds.
+        command(
+            "exec",
+            identifier,
+            "psql",
+            "-X",
+            "-w",
+            "-qAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "-c",
+            "CREATE ROLE mat276_once LOGIN",
+        )
+        count = command(
+            "exec",
+            identifier,
+            "psql",
+            "-X",
+            "-qAt",
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "-c",
+            "SELECT count(*) FROM pg_roles WHERE rolname='mat276_once'",
+        )
+        assert count.stdout.strip() == "1"
+    finally:
+        command("exec", identifier, "touch", "/tmp/mat276-init-release", check=False)
+        if client and client.poll() is None:
+            client.communicate(timeout=35)
+        command("stop", "--time", "20", identifier)
+        command("rm", identifier)
+
+
+def test_final_pg16_readiness_retries_only_tcp_select(monkeypatch):
+    calls = []
+    replies = iter(
+        [
+            SimpleNamespace(returncode=2, stdout="", stderr="initializing"),
+            SimpleNamespace(returncode=0, stdout="1\n", stderr=""),
+        ]
+    )
+
+    def command(*args, **kwargs):
+        calls.append((args, kwargs))
+        return next(replies)
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    wait_for_final_pg16(command, "fixture", time.monotonic() + 10)
+    assert len(calls) == 2
+    for args, kwargs in calls:
+        assert args[-2:] == ("-c", "SELECT 1")
+        assert args[args.index("-h") + 1] == "127.0.0.1"
+        assert kwargs == {"check": False}
+
+
+@pytest.mark.parametrize(
+    "method", ["docker", "compose", "switch", "start", "retire", "rolling_deploy"]
+)
+def test_approved_ast_baseline_detects_method_changes(method):
+    import ast
+
+    tree = ast.parse(Path(deploy.__file__).read_text())
+    node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == method)
+    node.body.append(ast.Pass())
+    assert hashlib.sha256(ast.dump(node).encode()).hexdigest() != PROD_METHOD_AST_SHA256[method]

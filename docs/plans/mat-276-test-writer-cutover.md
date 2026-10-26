@@ -435,3 +435,55 @@ durable intent), R2(이전 rolling 복구 안내), R3(CI의 실제 PostgreSQL/HA
 실행 설정이 격리 검증 조건과 다르면 차이에 한정한 추가 검증이 필요하다.
 hosted CI 전체 20분 예산, 실제 root 게시, Backend PR #123 dev 병합 및 테스트 배포는
 이 로컬 검증 결과에 포함되지 않는다. 운영 배포는 승인 범위 밖이다.
+
+## 14. PR17 hosted CI 실패 후 IMPLEMENT 수정
+
+대상 HEAD `968f3481a731cb841bb9a294d0d932cd5d89a7d7`, run `40321280869`,
+job `121566542991`의 실패를 기존 IMPLEMENT 역할로 조사했다. 이번 수정은
+`tests/test_test_writer_cutover.py`와 본 계획 문서뿐이다. §13의 로컬 인수와 hosted CI
+성공은 구분하며, 이 수정은 다시 독립 TEST/REVIEW와 CI 확인을 거쳐야 한다.
+
+### 원인 분리와 수정
+
+1. **얕은 checkout의 승인 base 부재는 확정·재현했다.** clean depth-1 clone에서 commit
+   count=1, shallow=true를 확인했고 기존 테스트의 `git show 1871c01:ops/deploy.py`가
+   CI와 동일하게 exit128로 실패했다. 승인 base의 6개 공통 메서드 AST와 4개 production
+   파일을 로컬의 실제 base object에서 추출해 테스트 안에 SHA256 literal로 고정했다.
+   AST는 Python3.14 `ast.dump` 기본값(위치 속성 제외), 파일은 원래 byte 그대로다.
+   현재 checkout에서 expected를 재생성하거나 history 부재 시 skip/fetch/fallback하지 않는다.
+   기존 6 AST/4 byte 비교의 감지 범위를 유지하며 여섯 메서드 각각의 AST 변경 감지 회귀도 추가했다.
+2. **PG16 임시 init 서버를 최종 readiness로 오인하는 fixture 결함은 재현했다.** CI log의
+   64 setup errors는 동일 최초 CREATE ROLE/DB psql의 exit2였지만 captured stderr가 로그에
+   없었다. 그러므로 당시 exit2의 상세 원인을 단정하지 않는다. 동일 digest의 공식 이미지
+   entrypoint를 로컬에서 읽어 init 서버가 `listen_addresses=''`로 시작됨을 확인했다.
+   새 합성 init hold fixture에서는 기존 socket `pg_isready`가 exit0인 동안 TCP psql은
+   connection refused/exit2였고, init을 해제하면 기존 socket의 read-only `pg_sleep` 연결이
+   administrator shutdown으로 exit2를 반환했다. 최종 TCP SELECT는 그 뒤 성공했다.
+   이는 readiness 경쟁의 직접 재현이며 CI 당시 orphan/특정 SQL 실행 여부를 증명하지 않는다.
+3. readiness를 고정 TCP `127.0.0.1`의 `psql -X -w ... SELECT 1` 성공·정확한 출력·빈 stderr로
+   변경했다. socket-only init 서버는 이 조건을 만족하지 못한다. deadline 안에서 **SELECT만**
+   반복하며 기존 CREATE ROLE/CREATE DATABASE는 readiness 이후 한 번만 실행한다. DDL 실패를
+   잡아 재시도하거나 이미 실행된 DDL을 자동 반복하지 않는다. Docker 오류는 계속 failure이며
+   합성 fixture의 stderr 마지막 1000자만 exception note로 남겨 후속 CI 진단 공백을 줄였다.
+
+### self-audit
+
+- 실제 서버·SSM·SSH·Backend Gradle 접근 없음. 다른 Backend 프로세스 중단 없음.
+- workflow, TEST 소유 runtime 파일, actual artifact opt-in 및 제품 파일 변경 없음.
+- 제품 SHA256 유지: deploy.py `2e1e621ba6421c322d823de2617967df141f75ca9cce28c2d042c17713e84356`,
+  backend_test_cutover.py `eb8de382a9b78be0d84746056b9ffe0d72849b11fd6a2acbc8fb2c0767a16722`.
+- 새 startup 재현은 임시 PG16 컨테이너에서 읽기 연결을 끊는 정상 init 종료를 관찰한다.
+  fixture 자체 정상 stop/rm만 수행하며 실제 서비스나 다른 테스트의 컨테이너를 건드리지 않는다.
+- 승인 baseline digest는 프로젝트의 Python3.14 AST 표현에 고정된다. 향후 Python AST/실제
+  공통 production 동작 변경은 기준 갱신을 별도로 리뷰해야 하며 자동 수용하지 않는다.
+- 첫 집중 실행(startup 재현 + final readiness + 기준 비교/변경 감지): **9 passed, 160 deselected**.
+
+최종 집중 검증: clean depth-1 clone(HEAD 968f3481, commit count 1)에서 기존 실패를 먼저
+재현한 뒤 **테스트 파일 한 개만** 수정본으로 적용했다. `MATE_DOCKER_TESTS=1
+MATE_TEST_WRITER_PG16=0 pytest tests/test_test_writer_cutover.py -q -k
+'pg16 or prod_implementation or approved_ast_baseline'` → **79 passed, 90 deselected,
+skip 0 (50.25s)**. PG16 본 행렬64, startup 재현1, opt-in6, read-only readiness1,
+production 기준1 및 AST 변경 감지6을 포함한다. clone에 과거 base object를 추가하지 않았다.
+동일 shallow checkout의 비-PG16/비-artifact 집중 회귀(test_deploy 포함)도 **134 passed**였다.
+ruff check/format check 및 git diff --check 통과. 새 hosted CI는 아직 실행하지 않았으므로
+이번 결과를 PR CI 성공으로 표기하지 않는다. 총괄의 독립 TEST/REVIEW와 후속 push를 기다린다.
