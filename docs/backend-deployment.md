@@ -38,7 +38,8 @@ test label은 `mate-deploy`, prod label은 `mate-deploy-prod`다. runner label �
 
 검토한 ops 디렉터리를 VM으로 전달한 후 `sudo python3 <전달 경로>/install.py --update`로
 설치한다. 이 명령은 여러 운영 파일을 갱신하므로 전체 변경을 검토한 경우에만 사용한다.
-두 파일만 수정했다면 해당 파일만 `sudo install -o root -g root -m 644`로 교체한다.
+MAT-276 test 전환의 두 파일은 아래 전용 최소 수동 전달 순서로 함께 게시한다.
+개별 `sudo install`로 교체하거나 전체 installer와 혼용하지 않는다.
 설정 설치 자체는 앱을 재시작하지 않는다.
 
 ## prod runner의 반복 가능한 로컬 준비
@@ -136,16 +137,22 @@ host root 우회를 사용하지 않는다. `PREPARED`는 계정·파일·권한
 
 ## 배포와 완료 판단
 
-1. 현재 HAProxy map에서 선택한 환경의 활성 슬롯을 읽는다.
-2. 반대 슬롯이 실행 중이면 덮어쓰지 않고 중단한다.
-3. 지정한 이미지 digest로 새 슬롯을 시작한다.
-4. Backend readiness와 HAProxy backend health가 통과하면 선택한 환경 경로만 전환한다.
-5. 기존 슬롯의 연결이 끝나길 기다린 뒤 SIGTERM을 보내고 종료를 확인한다.
+운영의 maintenance 프로토콜은 기존대로 유지한다. test는 다음 순서로만 교체한다.
 
-성공은 `DEPLOYED`와 종료 코드 0이다. `DRAIN_PENDING`은 이미 새 버전으로 전환됐지만
-이전 슬롯 종료가 완료되지 않은 상태이며 성공으로 취급하지 않는다.
-배포 실패만 재실행할 때는 GitHub Actions의 실패 job 재실행을 사용한다. 이전 성공 실행을
-재실행하면 이전 이미지가 배포될 수 있으므로 commit과 digest를 먼저 확인한다.
+1. 설치 pair hash, 승인된 old/candidate artifact, DB identity, test 전용 topology를 확인한다.
+2. 새 슬롯이 비어 있음을 확인하고 test route를 그 슬롯으로 닫는다(일시 503).
+3. 기존 HTTP 연결 0 → 모든 source Job pending 0을 기다린다.
+4. exact old ID에 restart=no → TERM 한 번 → 동일 실행의 정상 종료를 확인한다.
+5. DB app session 0을 확인한 뒤 **별도 연결의 새 snapshot**에서 pending/session 0을 확인한다.
+6. candidate-start-intent를 기록하고 검증한 이미지로 `--pull never` 시작한다.
+7. readiness 3회와 HAProxy UP 뒤 test.json, complete journal을 영속화한다.
+
+`DEPLOYED`와 종료 코드 0만 성공이다. test는 `DRAIN_PENDING`, `--finish-drain`, 자동
+rollback을 지원하지 않는다. incomplete journal이 있으면 Actions 재실행도 거절한다.
+route-close 이후 old가 실행 중일 수 있고 candidate-start-intent 이후에는 migration과
+새 쓰기가 이미 실행됐을 수 있다. journal 삭제/수동 complete/이전 digest 재실행으로
+복구하지 않는다. 총괄이 exact identity·route·완료 증거를 읽고 forward 절차를 검토한다.
+
 
 ## 읽기 전용 확인
 
@@ -322,13 +329,26 @@ curl --fail http://127.0.0.1:18211/actuator/health/readiness
 
 ## 실패와 복구
 
+현재 test는 [MAT-276 최소 전달 및 복구 계약](#mat-276-test-전용-두-파일-최소-전달-관리자-실행-이-pr에서는-미실행)을 따른다.
+최초 DB exec 전부터 durable intent가 남는다. UNKNOWN/timeout/취소 이후에는 DB child 종료를
+추정해 재실행하지 않는다. 정상 exit·ROLLBACK을 확인했지만 계약을 거절한 조회도 별도
+`initial-probe-rejected`로 남기며 자동 재개하지 않는다. pull/config 등 DB child 생성 전
+실패만 안전 재시도 경계다. old 없는 초기 기동은 정상 교체 계약 밖이므로 사전 거절한다.
+`test --finish-drain`, 이전 digest 재배포, 자동 map 복원은 현재 test 복구 방법이 아니다.
+운영 maintenance의 동작과 복구 계약은 아래 MAT-269 절을 유지한다.
+
+아래 목록은 **MAT-276 이전 rolling 구현의 당시 동작 기록**이다. 현재 test의 실행 지침이나
+운영 maintenance 복구 절차로 사용하지 않는다. 이전 검증 근거 보존을 위해 남긴다.
+
+### 과거 rolling 배포의 실패·복구 동작 (당시 기록)
+
 - 컨테이너 부재: 첫 배포에서는 정상이다. Docker 연결·권한 오류와 구분한다.
 - Docker 실행 오류: 현재 배포 도구는 상세 출력을 숨기며 별도 보호 로그 파일을 저장하지 않는다.
   root의 이미지 pull과 필수 bind 파일 존재를 먼저 확인한다.
 - readiness 실패: 새 슬롯 로그를 확인한다. 현재 라우팅은 유지되지만 migration은 이미
   적용됐을 수 있으므로 DB를 임의 초기화하거나 자동 rollback하지 않는다.
 - 미완료 drain/중단: map, 양쪽 슬롯, 실제 실행 프로세스를 확인한다. 실행 중 슬롯이나
-  lock 파일을 삭제해서 우회하지 않는다. 필요 시 검토 후 `mate-deploy test --finish-drain`을 사용한다.
+  lock 파일을 삭제해서 우회하지 않는다. 당시에는 검토 후 `mate-deploy test --finish-drain`을 사용했다. 현재 test에서는 거절한다.
 - 앱 rollback: 이전에 승인된 이미지 digest를 동일 배포 명령에 전달한다. schema 호환성을
   먼저 확인하며, 운영 DB 복원은 별도 승인·절차로 수행한다.
 - 라우팅 파일 쓰기 실패: 원본 map 복원을 시도한 뒤 현재 디스크 map에 HAProxy를 맞춰
@@ -354,7 +374,8 @@ curl --fail http://127.0.0.1:18211/actuator/health/readiness
 이미지의 `io.mate.deploy.schema=1`, `mode`, `writer-epoch`, `run-id`,
 `verify-attempt`와 OCI source/revision을 검사한다. mode는 `rolling|maintenance`이고
 label 누락을 rolling으로 해석하지 않는다. prod wrapper와 sudoers는 여전히 고정 digest
-한 인자만 받는다. test는 기존 rolling 경로이며 prod ledger/probe/admission을 읽지 않는다.
+한 인자만 받는다. MAT-269 작성 당시 test는 rolling 경로였다. 현재 test는 MAT-276
+전용 전환을 사용하며 prod ledger/probe/admission을 읽지 않는다.
 
 maintenance는 이미지 pull/Compose 검증과 read-only probe를 먼저 완료하고 최대 600초
 자연 idle을 기다린다. 계속 busy면 기존 서버·HTTP route·gate·DAG pause를 유지하며
@@ -455,3 +476,196 @@ JVM 검사용 `postgres:16-alpine`도 로컬에 준비돼 있어야 한다. Grad
 기록해야 한다. §18–20의 기존 실물 성공은 이전 fixture 실행의 증거이며, 이번 명시 입력 방식의 독립 재검증 결과는
 후속 계획 기록으로 구분한다. 이 검사는 probe의 stdin/EOF·시간 제한과 실제 JVM/init 종료를 확인하며,
 운영 SSM/DB의 safe/busy 집계나 전체 운영 배포를 검증하지 않는다.
+
+## MAT-276 test 전용 두 파일 최소 전달 (관리자 실행, 이 PR에서는 미실행)
+
+전체 `install.py --update` / `prepare_prod_runner`를 실행하지 않는다. 게시 대상은
+`/opt/mate/ops/backend_test_cutover.py`, `/opt/mate/ops/deploy.py` 두 개다. 공용 lock,
+wrapper/Compose/identity/production/Pipelines 파일을 교체하지 않는다. 향후 전체 installer가
+이 pair를 덮으면 test hash 검사가 배포를 거절한다. 새 모듈이 없을 때 rolling fallback은 없다.
+
+관리자는 먼저 test runner 접수를 중지하고, 진행/대기 test 배포 및 예전 코드를 이미 읽은
+Python caller가 없음을 확인한다. 실제 service 이름을 확인해서 기존 운영 절차로 처리한다.
+prod runner를 멈추지 않는다. 기존 lock이 사용 중이면 아래 명령은 즉시 실패한다.
+
+설치 인수에는 다음이 필요하다. 단순히 JSON의 true 값을 채우는 것으로 검증을 대체하지 않는다.
+
+- 최초 old digest·image ID에 대해 실제 artifact의 accepted Job 저장, finalizer 동일 TX,
+  terminal 재선점 불가, scheduler=false, JVM/init 정상 종료 코드 0/143의 독립 증거.
+- DB exact identity와 고정 postgres16 이미지·`mate-test-db`/`postgres` Compose 정보.
+- test 앱이 `mate_test`/`mate_test_app`만 사용하고 직접 slot 유입·Mac/외부 writer·독립 worker가 없음.
+- 고정 app-role local socket SQL의 인증/catalog/rollback 성공. 비밀번호/pgpass/SSM 조회,
+  admin fallback, pg_hba/role 변경은 하지 않는다. 실패하면 기존 배포를 보존한다.
+
+검토 commit의 두 파일과 승인 manifest를 root 전용 `/root/mat-276-reviewed`에 준비한다.
+이 디렉터리는 관리자가 확인한 별도 전달 위치이며 runner 소유 경로에서 root Python을
+실행하지 않는다. SHA256은 해당 **최종 승인 commit**에서 각각 산출하여 리뷰 기록과
+대조한다. 이 문서에 아직 존재하지 않는 commit의 hash를 미리 넣지 않는다.
+
+`approved.json`은 다음 구조다. `old_hashes`는 실제 설치본의 승인 SHA256(첫 설치의 module만
+null 가능), `hashes`는 전달한 두 파일의 승인 SHA256이다. 소스 manifest, 이전 파일 백업은
+root staging에만 보관하며 runtime에는 설치 기록과 두 파일만 전달한다.
+
+```json
+{
+  "old_hashes": {"deploy.py": "<approved installed SHA256>", "backend_test_cutover.py": null},
+  "installation": {
+    "schema": 1, "phase": "complete",
+    "hashes": {"deploy.py": "<approved new SHA256>", "backend_test_cutover.py": "<approved new SHA256>"},
+    "database": {"<all exact identity fields from INSPECT>": "<administrator verified values>"},
+    "initial_old": {"image": "ghcr.io/mate-pjt/mate-backend@sha256:<old digest>", "image_id": "sha256:<old image ID>", "contract": "test-source-job-drain/v1", "artifact_verified": true, "normal_exit_codes": [0, 143]},
+    "release_contract": {"contract": "test-source-job-drain/v1", "backend_ci_preserves_job_contract": true},
+    "topology": {"http_only_haproxy": true, "no_external_writers": true, "scheduler_disabled": true, "runner_quiesced_for_install": true}
+  }
+}
+```
+
+`database`의 exact 필드는 `backend_test_cutover.py`의 `INSPECT`/`IDENTITY_KEYS`와 같다.
+전체 inspect/Config.Env를 출력하지 않는다. root 검토본 hash를 확인한 후, 아래 명령은
+모듈을 실행하지 않고 AST에서 고정 INSPECT 문자열만 읽어 좁은 DB identity를 반환한다.
+결과를 관리자 인수와 대조해 manifest에 넣는다(운영 컨테이너는 조회하지 않는다).
+
+```bash
+sudo /usr/bin/python3 -I - <<'PY'
+import ast, subprocess
+from pathlib import Path
+source = Path('/root/mat-276-reviewed/backend_test_cutover.py').read_text()
+tree = ast.parse(source)
+formats = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+           and any(isinstance(t, ast.Name) and t.id == 'INSPECT' for t in n.targets)]
+assert len(formats) == 1
+subprocess.run(['/usr/bin/docker', '--host', 'unix:///var/run/docker.sock', 'inspect',
+                '--format', formats[0], 'mate-test-postgres'], check=True, timeout=10,
+               env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':'/root'})
+PY
+```
+
+다음은 **기존 lock을 열어 NB 취득한 한 관리자 작업**이다. 새 설치 harness 파일을 만들지
+않는 일회성 명령이며 별도 root shell에서 검토 후 실행한다. root 전용 전달본과 manifest
+준비/검토를 마친 뒤에만 실행한다. placeholders·hash 불일치·기존 백업 디렉터리·unsafe
+path·incomplete cutover를 발견하면 쓰기 전에 중단한다. 코드 게시 중 취소/오류가 생기면
+접수를 재개하지 않는다. 같은 검토 pair로 forward 복구를 별도로 검토한다.
+
+```bash
+sudo /usr/bin/python3 -I - <<'PY'
+import fcntl, hashlib, json, os, re, stat, tempfile
+from pathlib import Path
+root = Path('/opt/mate')
+stage = Path('/root/mat-276-reviewed')
+names = ('backend_test_cutover.py', 'deploy.py')  # deploy entrypoint LAST
+
+def safe(path, directory=False, mode=None):
+    for item in (*reversed(path.parents), path):
+        st = item.lstat()
+        assert (stat.S_ISDIR(st.st_mode) if item != path or directory else stat.S_ISREG(st.st_mode))
+        assert st.st_uid == st.st_gid == 0 and not st.st_mode & 0o022
+        if item == path and not directory:
+            assert st.st_nlink == 1
+        if item == path and mode is not None:
+            assert stat.S_IMODE(st.st_mode) == mode
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        assert key not in result
+        result[key] = value
+    return result
+
+def read(path):
+    return json.loads(path.read_text(), object_pairs_hook=unique)
+
+def digest(content):
+    return hashlib.sha256(content).hexdigest()
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+def publish(path, content, mode):
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        sync_dir(path.parent)
+    finally:
+        if os.path.exists(temporary): os.unlink(temporary)
+
+safe(stage, directory=True, mode=0o700)
+safe(stage / 'approved.json', mode=0o600)
+safe(root / 'state', directory=True)
+safe(root / 'ops', directory=True)
+lockpath = root / 'state/deploy.lock'
+safe(lockpath, mode=0o600)
+lock = os.open(lockpath, os.O_RDWR | os.O_NOFOLLOW)
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert os.fstat(lock).st_ino == lockpath.stat().st_ino
+    approved = read(stage / 'approved.json')
+    assert set(approved) == {'old_hashes', 'installation'}
+    record = approved['installation']
+    assert set(record) == {'schema','phase','hashes','database','initial_old','release_contract','topology'}
+    assert type(record['schema']) is int and record['schema'] == 1 and record['phase'] == 'complete'
+    assert set(approved['old_hashes']) == set(record['hashes']) == set(names)
+    assert record['topology'] == {'http_only_haproxy': True, 'no_external_writers': True,
+        'scheduler_disabled': True, 'runner_quiesced_for_install': True}
+    journal = root / 'state/test-cutover.json'
+    if journal.exists() or journal.is_symlink():
+        safe(journal, mode=0o600)
+        prior = read(journal)
+        assert type(prior.get('schema')) is int and prior['schema'] == 1 and prior.get('phase') == 'complete'
+    marker = root / 'state/test-cutover-installation.json'
+    if marker.exists() or marker.is_symlink():
+        safe(marker, mode=0o600)
+        assert read(marker).get('phase') == 'complete'  # failed install needs reviewed recovery
+    content, old = {}, {}
+    for name in names:
+        safe(stage / name, mode=0o644)
+        content[name] = (stage / name).read_bytes()
+        assert re.fullmatch('[0-9a-f]{64}', record['hashes'][name])
+        assert digest(content[name]) == record['hashes'][name]
+        destination = root / 'ops' / name
+        expected = approved['old_hashes'][name]
+        if expected is None:
+            assert name == 'backend_test_cutover.py'
+            assert not destination.exists() and not destination.is_symlink()
+        else:
+            assert re.fullmatch('[0-9a-f]{64}', expected)
+            safe(destination, mode=0o644)
+            old[name] = destination.read_bytes()
+            assert digest(old[name]) == expected
+    backup = stage / 'backup'
+    backup.mkdir(mode=0o700)  # exclusive; never overwrite a previous reviewed backup
+    sync_dir(stage)
+    for name, data in old.items(): publish(backup / name, data, 0o600)
+    if marker.exists(): publish(backup / 'installation.json', marker.read_bytes(), 0o600)
+    publish(marker, (json.dumps(dict(record, phase='installing'))+'\n').encode(), 0o600)
+    for name in names: publish(root / 'ops' / name, content[name], 0o644)
+    for name in names:
+        safe(root / 'ops' / name, mode=0o644)
+        assert digest((root / 'ops' / name).read_bytes()) == record['hashes'][name]
+    publish(marker, (json.dumps(record)+'\n').encode(), 0o600)
+    assert os.fstat(lock).st_ino == lockpath.stat().st_ino
+finally:
+    os.close(lock)
+PY
+```
+
+공통 `ops-installation.json`·Pipelines checkpoint를 위 명령은 읽거나 쓰지 않는다.
+기존 `deploy.main`의 공통 installation 검사는 유지한다. 두 파일 hash·private 설치 기록·
+app-role probe와 topology 인수를 최종 확인한 관리자만 test runner를 재개한다.
+후속 candidate는 기존 Backend verify→publish→digest CLI 신뢰 경계를 따른다. 매 release
+root digest 등록은 없다. 초기 설치 인수의 `release_contract`는 Backend release workflow가
+accepted/finalizer/terminal 재선점/scheduler/정상 종료 계약을 계속 검증한다는 책임의 인수다.
+Infra가 digest만으로 이 의미를 증명하지는 않는다. Backend가 계약을 변경하거나 해당 검증을
+유지하지 못하면 자동 배포를 중단하고 전환 계약을 다시 검토해야 한다.
+이후 old는 직전 complete journal의 candidate 실행 identity와 exact digest/image ID가
+일치해야 한다. 최초 old만 `initial_old` 인수를 사용하며 과거 journal을 삭제해 우회하지 않는다.
+장부와 무관한 migration 때문에 Infra 코드/설치 기록을 갱신할 필요는 없다.
+
+**실제 설치 인수 전 Backend PR #123 dev 병합을 보류한다.** source 코드와 로컬 fixture 통과만으로
+VM 설치 성공, 실제 인증·topology·artifact 완료를 주장하지 않는다.

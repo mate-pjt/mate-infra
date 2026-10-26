@@ -85,3 +85,23 @@ floor, scheduler의 원래/현재 restart 정책과 StartedAt/RestartCount, 정�
 `scheduler-start-intent` 이후에는 수집이 재개됐을 수 있다. scheduler나 old Backend를 자동으로
 다시 시작하거나 gate를 다시 닫지 않는다. `scheduler-restart-restored`도 ledger/Pipelines 기록과
 최종 journal이 모두 완료되기 전에는 운영 성공을 뜻하지 않는다.
+
+## MAT-276 테스트 Backend 전환 실패
+
+테스트 배포는 HTTP를 빈 슬롯으로 닫고, 전역 source Job pending 0을 확인한 뒤 exact old를
+TERM한다. old 정상 종료 → app DB session 0 → 새 snapshot의 pending 0 이후에만 candidate를
+시작한다. `test --finish-drain`과 incomplete journal의 자동 재실행은 거절한다.
+
+관리자는 `/opt/mate/state/test-cutover.json`의 operation/phase/identity/receipt와
+`test-cutover-installation.json`의 pair hash를 보호된 환경에서 확인한다. 원문·credential은
+기록하지 않는다. route-close 뒤 실패하면 old가 아직 쓰고 있을 수 있다.
+`candidate-start-intent` 이후 실패하면 migration/새 쓰기 또는 HTTP 재개가 이미 있었을 수 있다.
+이때 이전 이미지 시작/route rollback/강제 종료/자동 재처리를 하지 않는다.
+
+journal 삭제·수동 complete·과거 Actions run 재실행은 복구가 아니다. 총괄과 독립 검토자가
+실행 identity, DB 완료 증거, route, schema 경계를 확인한 forward 복구만 검토한다.
+DB probe는 고정 앱 역할/local socket으로만 접속한다. 인증이나 catalog가 UNKNOWN이면
+비밀번호 탐색·admin fallback·pg_hba/role 수정을 하지 않고 멈춘다.
+
+두 파일 전달·lock 수명·백업·설치 인수는 [최소 전달 절차](backend-deployment.md#mat-276-test-전용-두-파일-최소-전달-관리자-실행-이-pr에서는-미실행)를 따른다.
+운영 maintenance/Pipelines 복구 절차는 이 test journal의 영향을 받지 않는다.
