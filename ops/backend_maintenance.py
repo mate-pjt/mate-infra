@@ -586,9 +586,9 @@ class Production:
                     prod_mount or backend_image or name.startswith("mate-prod-")
                 ) and not is_backend:
                     raise RuntimeError("Unmanaged Backend writer container.")
-                # Tunnel/AI also use uid 10001. They are permitted only inside
-                # containers without the prod identity; host uid 10001 is not.
-                if not is_backend and info["user"] in {"10001", "10001:10001"}:
+                # Account for processes in non-Backend containers regardless of
+                # user naming; host uid 10001 and JVMs remain restricted.
+                if not is_backend:
                     pids = self.command("top", info["id"], "-eo", "pid").splitlines()
                     if not pids or pids[0].strip() != "PID":
                         raise RuntimeError("Unknown process inventory.")
