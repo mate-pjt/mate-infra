@@ -123,6 +123,147 @@ def production(tmp_path, helper):
     return m.Production(deploy.Deployment("prod", tmp_path), helper)
 
 
+@pytest.fixture
+def inventory_fixture(production, monkeypatch):
+    containers = []
+    processes = []
+    top_output = {"other-id": "PID\n101\n102\n", "slot-id": "PID\n201\n"}
+    top_calls = []
+
+    class Process:
+        def __init__(self, pid, uid, comm):
+            self.name = str(pid)
+            self.uid = uid
+            self.comm = comm
+
+        def stat(self):
+            return SimpleNamespace(st_uid=self.uid)
+
+        def __truediv__(self, name):
+            assert name == "comm"
+            return SimpleNamespace(read_text=lambda: self.comm)
+
+    def command(*args):
+        assert args[0] == "top" and args[2:] == ("-eo", "pid")
+        top_calls.append(args[1])
+        result = top_output[args[1]]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(production, "containers", lambda: containers)
+    monkeypatch.setattr(production, "command", command)
+    monkeypatch.setattr(m, "Path", lambda path: SimpleNamespace(iterdir=lambda: iter(processes)))
+    return SimpleNamespace(
+        production=production,
+        containers=containers,
+        processes=processes,
+        process=Process,
+        top_output=top_output,
+        top_calls=top_calls,
+    )
+
+
+def inventory_container(**changes):
+    return {
+        "id": "other-id",
+        "name": "/cartify-app",
+        "image": "cartify:latest",
+        "image_id": "other-image",
+        "running": True,
+        "restarting": False,
+        "paused": False,
+        "pid": 101,
+        "user": "cartify",
+        "mounts": [],
+        "project": "cartify",
+        "service": "app",
+    } | changes
+
+
+def test_writer_inventory_accepts_named_user_container_processes(inventory_fixture):
+    f = inventory_fixture
+    f.containers.append(inventory_container())
+    f.processes.extend([f.process(101, 10001, "docker-init"), f.process(102, 10001, "java")])
+
+    f.production.writer_inventory({})
+
+    assert f.top_calls == ["other-id"]
+
+
+@pytest.mark.parametrize("uid,comm", [(10001, "worker"), (1000, "java")])
+def test_writer_inventory_rejects_uncontained_host_process(inventory_fixture, uid, comm):
+    f = inventory_fixture
+    f.containers.append(inventory_container())
+    f.processes.append(f.process(999, uid, comm))
+    with pytest.raises(RuntimeError, match="Unmanaged runtime process"):
+        f.production.writer_inventory({})
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"image": IMAGE},
+        {"name": "/mate-prod-rogue"},
+        {"mounts": [{"Source": "/etc/mate/prod/identity"}]},
+    ],
+)
+def test_writer_inventory_rejects_unmanaged_backend_container(inventory_fixture, changes):
+    f = inventory_fixture
+    f.containers.append(inventory_container(**changes))
+    with pytest.raises(RuntimeError, match="Unmanaged Backend writer container"):
+        f.production.writer_inventory({})
+    assert f.top_calls == []
+
+
+@pytest.mark.parametrize(
+    "changes,message",
+    [
+        ({"project": "wrong"}, "ownership drift"),
+        ({"paused": True}, "state is unknown"),
+        ({"restarting": True}, "state is unknown"),
+        ({"running": False, "pid": 201}, "state is unknown"),
+        ({"mounts": [{"Source": "/etc/mate/prod/identity"}]}, "prod identity access"),
+    ],
+)
+def test_writer_inventory_rejects_invalid_test_slot(inventory_fixture, changes, message):
+    f = inventory_fixture
+    slot = inventory_container(
+        id="slot-id", name="/mate-test-blue", project="mate-test-blue", service="backend", pid=201
+    )
+    f.containers.append(slot | changes)
+    with pytest.raises(RuntimeError, match=message):
+        f.production.writer_inventory({})
+
+
+@pytest.mark.parametrize(
+    "output", ["", "not PID\n101\n", "PID\nnot-a-pid\n", RuntimeError("top failed")]
+)
+def test_writer_inventory_rejects_unknown_container_processes(inventory_fixture, output):
+    f = inventory_fixture
+    f.containers.append(inventory_container())
+    f.top_output["other-id"] = output
+    with pytest.raises((RuntimeError, ValueError)):
+        f.production.writer_inventory({})
+
+
+def test_writer_inventory_checks_adopted_prod_slot(inventory_fixture):
+    f = inventory_fixture
+    f.containers.append(
+        inventory_container(
+            id="slot-id",
+            name="/mate-prod-blue",
+            project="mate-prod-blue",
+            service="backend",
+            pid=201,
+        )
+    )
+    f.processes.append(f.process(201, 10001, "java"))
+    f.production.writer_inventory({"slot-id": "other-image"})
+    with pytest.raises(RuntimeError, match="Active prod writer inventory"):
+        f.production.writer_inventory({})
+
+
 @pytest.mark.parametrize(
     "phase",
     [
