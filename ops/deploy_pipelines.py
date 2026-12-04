@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""운영 Airflow 전용 root 명령. idle을 증명할 수 없으면 아무 작업도 종료하지 않는다."""
+"""운영 Airflow 전용 root 명령. 실행 중 task가 없음을 증명할 수 없으면 아무 작업도 종료하지 않는다."""
 
 import base64
 import fcntl
@@ -30,6 +30,49 @@ SELECT (SELECT count(*) FROM public.dag_run WHERE state IS NULL OR state NOT IN
 ('success','failed')) + (SELECT count(*) FROM public.task_instance WHERE state IS NULL OR
 state NOT IN ('success','failed','skipped','upstream_failed','removed'));
 """
+# Backend maintenance는 위 BUSY_SQL과 close_admission.sql을 그대로 쓴다. 아래는 Pipelines 배포 전용이다.
+# DAG를 모두 멈추면 DagRun은 DB에 남은 채 멈추고, 다시 켜면 멈춘 지점부터 이어진다.
+# 그래서 DagRun 종료가 아니라 "지금 실행 중인 task가 없음"만 기다린다.
+RESTING_TASK_STATES = (
+    "success",
+    "failed",
+    "skipped",
+    "upstream_failed",
+    "removed",
+    "scheduled",
+    "up_for_retry",
+    "up_for_reschedule",
+)
+_RESTING = ",".join(f"'{state}'" for state in RESTING_TASK_STATES)
+EXECUTING_SQL = f"""
+SELECT (SELECT count(*) FROM public.dag WHERE NOT is_paused) + (SELECT count(*) FROM
+public.task_instance WHERE state IS NOT NULL AND state NOT IN ({_RESTING}));
+"""
+IDLE_CHECK = """LOCK TABLE public.dag_run, public.task_instance IN ACCESS EXCLUSIVE MODE;
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM public.dag_run WHERE state IS NULL OR state NOT IN ('success', 'failed'))
+     OR EXISTS (SELECT 1 FROM public.task_instance WHERE state IS NULL OR state NOT IN
+       ('success', 'failed', 'skipped', 'upstream_failed', 'removed')) THEN
+    RAISE EXCEPTION 'Deployment deferred: metadata is not idle';
+  END IF;
+END $$;
+"""
+# scheduler와 같은 dag → dag_run/task_instance 순서로 잠가 lock 순환을 만들지 않는다.
+DRAINED_CHECK = f"""LOCK TABLE public.dag IN SHARE MODE;
+LOCK TABLE public.dag_run, public.task_instance IN ACCESS EXCLUSIVE MODE;
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM public.dag WHERE NOT is_paused)
+     OR EXISTS (SELECT 1 FROM public.task_instance WHERE state IS NOT NULL AND state NOT IN
+       ({_RESTING})) THEN
+    RAISE EXCEPTION 'Deployment deferred: tasks are still executing';
+  END IF;
+END $$;
+"""
+ACTIVE_DAGS_SQL = (
+    "SELECT COALESCE(json_agg(dag_id ORDER BY dag_id), '[]') FROM public.dag WHERE NOT is_paused;"
+)
+DAG_ID = re.compile(r"[A-Za-z0-9_.-]{1,250}")
+DRAIN_SECONDS = 600
 GATE_SQL = """SELECT CASE WHEN count(*)=0 THEN '0'
 WHEN count(*)=2 AND count(*) FILTER (WHERE tgenabled='A' AND tgtype=31
 AND tgrelid IN ('public.dag_run'::regclass,'public.task_instance'::regclass)
@@ -63,6 +106,30 @@ def root_path(path, *, directory=False, private=False):
             raise RuntimeError("Hard-linked deployment inputs are not supported.")
         if current == path and private and info.st_mode & 0o077:
             raise RuntimeError("Private deployment file permissions are too broad.")
+
+
+def drained_gate_sql():
+    """검토한 gate SQL의 trigger 설치부는 그대로 두고, 재검사 조건만 drain 기준으로 바꾼다."""
+    text = (ROOT / "airflow_runtime/close_admission.sql").read_text()
+    if text.count(IDLE_CHECK) != 1:
+        raise RuntimeError("Reviewed admission SQL changed; inspect root-owned installation.")
+    return text.replace(IDLE_CHECK, DRAINED_CHECK)
+
+
+def safe_reason(error):
+    """이 파일이 고정 문구로 만든 RuntimeError만 보여준다. 그 밖의 예외 내용은 숨긴다."""
+    trace = error.__traceback__
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    if (
+        type(error) is RuntimeError
+        and trace is not None
+        and trace.tb_frame.f_code.co_filename == __file__
+        and len(error.args) == 1
+        and isinstance(error.args[0], str)
+    ):
+        return error.args[0]
+    return "Details suppressed."
 
 
 def atomic(path, value):
@@ -215,12 +282,66 @@ class Deployment:
             )
 
     def close_gate(self):
-        """busy 사전 검사 후 트랜잭션 lock 아래 재확인하므로 신규 trigger 경합을 닫는다."""
-        if self.sql(BUSY_SQL) != "0":
-            raise RuntimeError("Deployment deferred: active/queued/deferred/unknown work remains.")
-        self.sql((ROOT / "airflow_runtime/close_admission.sql").read_text())
-        if not self.gate() or self.sql(BUSY_SQL) != "0":
-            raise RuntimeError("Could not prove closed admission and idle metadata.")
+        """실행 중 task 사전 검사 후 트랜잭션 lock 아래 재확인하므로 신규 trigger 경합을 닫는다."""
+        if self.sql(EXECUTING_SQL) != "0":
+            raise RuntimeError("Deployment deferred: tasks are still executing.")
+        self.sql(drained_gate_sql())
+        if not self.gate() or self.sql(EXECUTING_SQL) != "0":
+            raise RuntimeError("Could not prove closed admission and drained tasks.")
+
+    def active_dags(self):
+        """배포가 잠시 멈출 DAG id를 검증한다. 배포 뒤에는 정확히 이 DAG만 다시 켠다."""
+        value = json.loads(self.sql(ACTIVE_DAGS_SQL))
+        if not isinstance(value, list) or any(
+            not isinstance(item, str) or DAG_ID.fullmatch(item) is None for item in value
+        ):
+            raise RuntimeError("Unexpected DAG identifier; manual inspection required.")
+        return value
+
+    def set_paused(self, dags, paused):
+        """DAG pause만 바꾼다. 멈춘 DagRun과 task 기록은 그대로 두어 다시 켜면 이어진다."""
+        if any(not isinstance(item, str) or DAG_ID.fullmatch(item) is None for item in dags):
+            raise RuntimeError("Unexpected DAG identifier; manual inspection required.")
+        if dags:
+            names = ",".join(f"'{item}'" for item in dags)
+            value = "true" if paused else "false"
+            self.sql(f"UPDATE public.dag SET is_paused={value} WHERE dag_id IN ({names});")
+
+    def drain(self):
+        """새 task 시작이 멈춘 상태에서 실행 중 task만 끝나길 기다린 뒤 gate를 닫는다.
+
+        재시도하는 경우는 두 가지뿐이다: 실행 중 task가 남아 있음, gate 설치 트랜잭션이
+        rollback되어 gate가 여전히 열려 있음(재검사 실패·lock timeout). 그 밖의 오류는
+        기다리지 않고 바로 올려 run()이 admission과 pause를 즉시 되돌리게 한다.
+        """
+        script = drained_gate_sql()
+        deadline = time.monotonic() + DRAIN_SECONDS
+        while True:
+            if self.sql(EXECUTING_SQL) == "0":
+                try:
+                    self.sql(script)
+                except RuntimeError:
+                    if self.gate():
+                        raise RuntimeError(
+                            "Admission gate closed without a proven drain; restoring."
+                        ) from None
+                else:
+                    if not self.gate() or self.sql(EXECUTING_SQL) != "0":
+                        raise RuntimeError("Could not prove closed admission and drained tasks.")
+                    return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "Deployment deferred: tasks were still executing after the drain window."
+                )
+            time.sleep(5)
+
+    def release(self, dags, was_closed):
+        """drain을 멈출 때 원래 admission을 먼저 복원한 뒤 배포가 멈춘 DAG만 다시 켠다."""
+        if not was_closed and self.gate():
+            self.sql((ROOT / "airflow_runtime/open_admission.sql").read_text())
+        if self.gate() != was_closed:
+            raise RuntimeError("Could not restore admission state.")
+        self.set_paused(dags, False)
 
     def stop_idle(self, containers):
         """이미 idle인 프로세스만 TERM으로 종료한다. 시간 초과 시 SIGKILL/강제 교체하지 않는다."""
@@ -364,17 +485,40 @@ class Deployment:
         if exists == "t" and previous is None:
             raise RuntimeError("Unmanaged metadata database; explicit adoption review required.")
         was_closed = True
-        if exists == "t":
-            was_closed = self.gate()
-            self.close_gate()
-        elif self.sql("SELECT count(*) FROM pg_tables WHERE schemaname='public';") != "0":
-            raise RuntimeError("Metadata is partially initialized; manual recovery required.")
+        paused = []
         state = {
             "image": self.image,
             "previous_image": previous["image"] if previous else None,
             "phase": "admission-closed",
             "was_closed": was_closed,
         }
+        if exists == "t":
+            was_closed = self.gate()
+            if not was_closed:
+                paused = self.active_dags()
+            # pause 전에 기록한다. 중간에 끊기면 다음 배포를 막고 다시 켤 DAG를 남긴다.
+            state |= {"phase": "draining", "was_closed": was_closed, "paused_dags": paused}
+            atomic(record, state)
+            try:
+                self.set_paused(paused, True)
+                self.drain()
+            except Exception as error:
+                try:
+                    self.release(paused, was_closed)
+                    atomic(record, previous)
+                except Exception:
+                    raise RuntimeError(
+                        "Drain stopped but DAG/admission restoration failed; "
+                        "inspect paused_dags in the durable record."
+                    ) from None
+                if type(error) is RuntimeError and str(error).startswith("Deployment deferred"):
+                    raise error from None
+                raise RuntimeError(
+                    "Drain failed; previous DAG and admission state restored."
+                ) from None
+        elif self.sql("SELECT count(*) FROM pg_tables WHERE schemaname='public';") != "0":
+            raise RuntimeError("Metadata is partially initialized; manual recovery required.")
+        state["phase"] = "admission-closed"
         atomic(record, state)
         try:
             self.stop_idle(containers)
@@ -433,6 +577,9 @@ class Deployment:
                 self.sql((ROOT / "airflow_runtime/open_admission.sql").read_text())
                 if self.gate():
                     raise RuntimeError("Admission restoration failed.")
+                # gate를 연 뒤에만 다시 켠다. 닫힌 gate 아래 due DAG는 scheduler를 종료시킨다.
+                self.set_paused(paused, False)
+            state.pop("paused_dags", None)
             state["phase"] = "ready"
             state["admission_closed"] = was_closed
             atomic(record, state)
@@ -462,6 +609,7 @@ class Deployment:
                         self.sql((ROOT / "airflow_runtime/open_admission.sql").read_text())
                     if self.gate() != was_closed:
                         raise RuntimeError("Could not restore admission state.")
+                    self.set_paused(paused, False)
                     atomic(record, previous)
                     raise RuntimeError(
                         "Deployment failed before migration; previous runtime restored."
@@ -515,9 +663,10 @@ def main():
                 raise RuntimeError("Explicit metadata admin credential is required.")
             environment["PIPELINES_ADMIN_PASSWORD"] = admin_password
             Deployment(image, environment).run(credentials)
-    except Exception:
+    except Exception as error:
         print(
-            "Pipelines deployment refused or incomplete; inspect root-owned state. Details suppressed.",
+            "Pipelines deployment refused or incomplete; inspect root-owned state. Reason: "
+            + safe_reason(error),
             file=sys.stderr,
         )
         raise SystemExit(1) from None

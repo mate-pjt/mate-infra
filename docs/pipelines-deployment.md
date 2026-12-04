@@ -119,25 +119,43 @@ API token 만료는 3600초로 두며 무기한 token 편법은 없다. 현재 B
 관리자 trigger 연동 및 실제 수집이 완료되었다고 판단하지 않는다. Backend 수정은 별도 작업이다.
 이 Backend → Airflow JWT 발급·만료 문제는 MAT-251의 Pipelines → Backend 수집 경로 수정으로 해결되지 않는다.
 
-## 기존 작업을 자르지 않는 idle-only 배포
+## 실행 중 task를 자르지 않는 drain 배포
+
+DagRun이 끝나길 기다리지 않는다. 10분짜리 DAG가 5분마다 이어서 도는 운영에서는
+"끝나지 않은 DagRun 0개" 순간이 오지 않아 배포가 영원히 거절되었다(2026-12-04, 12회 연속 거절).
+DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하면 멈춘 지점부터 이어진다.
+따라서 배포가 기다리는 것은 **지금 실행 중인 task가 끝나는 것**뿐이다. 대기 시간은 DAG 길이가 아니라 task 하나 길이다.
 
 1. root-owned 경로, 파일 권한, 단일 배포 lock, 배포 상태와 현재 컨테이너 신원을 검사한다.
 2. 후보 digest를 pull하고 Linux amd64 및 Airflow **정확히 3.2.1**인지 검사한다. Airflow upgrade는 별도 계획을 요구한다.
+   같은 버전만 허용하므로 멈춘 DagRun을 schema 변경 없이 그대로 이어갈 수 있다.
 3. 기존 metadata DB가 healthy가 아니면 재시작하지 않고 중단한다. 최초 빈 DB만 새로 만든다.
-4. running/queued DagRun, nonterminal/NULL task가 하나라도 있으면 **pause/stop/migration 없이 즉시 배포 보류**한다.
-   deferred, up_for_retry, up_for_reschedule, unknown 상태도 busy다. 기록이 애매하면 운영자 확인을 요구한다.
-5. `dag_run`/`task_instance`에 짧은 ACCESS EXCLUSIVE lock을 잡고 같은 idle 검사를 다시 한 트랜잭션 안에서 수행한다.
-   경쟁 transaction이 먼저 새 run을 넣으면 idle 검사가 실패해 gate 설치도 rollback된다.
-6. idle이 증명된 경우에만 두 테이블 INSERT/UPDATE/DELETE admission trigger를 설치한다. API/manual trigger,
-   scheduler 생성, CLI task clear도 metadata 쓰기 경계에서 거절된다. 3초 lock timeout은 fail-closed다.
+4. admission이 열려 있으면 켜진 DAG id를 검증해 `deployment.json`에 `phase=draining`, `paused_dags`로 **먼저 기록**하고
+   그 DAG만 pause한다. 이후 끊기면 non-ready 기록이 다음 배포를 막고, 다시 켤 DAG 목록이 남는다.
+5. 켜진 DAG가 0개이고 실행 중 task가 0개가 될 때까지 최대 600초 기다린다. 멈춰 있어도 되는 task 상태는
+   terminal, NULL, `scheduled`, `up_for_retry`, `up_for_reschedule`뿐이다. `queued`, `running`, `restarting`,
+   `deferred`와 알 수 없는 상태는 실행 중으로 본다. 끝나지 않은 DagRun은 남아 있어도 된다.
+6. scheduler와 같은 순서로 `dag`에 SHARE lock, `dag_run`/`task_instance`에 짧은 ACCESS EXCLUSIVE lock을 잡고
+   같은 drain 검사를 한 트랜잭션 안에서 다시 한 뒤 두 테이블 INSERT/UPDATE/DELETE admission trigger를 설치한다.
+   재시도는 "실행 중 task가 남음"과 "설치 트랜잭션이 rollback되어 gate가 열린 채임"일 때만 한다.
+   gate가 닫혔거나 알 수 없는 상태에서 난 오류, SQL 불일치는 기다리지 않고 바로 7번 복구로 간다.
+   trigger 설치부는 검토한 `close_admission.sql` 그대로이고 재검사 조건만 바꾼다. 원본 SQL이 바뀌면 배포를 거절한다.
+   API/manual trigger, scheduler 생성, CLI task clear도 metadata 쓰기 경계에서 거절된다. 3초 lock timeout은 fail-closed다.
    이는 승인된 코드/운영자가 gate를 임의 해제하지 않는다는 신뢰 경계이며 악의적인 DB owner 방어 도구는 아니다.
-7. 기존의 **idle** API/processor/scheduler에 TERM만 보내고 종료를 확인한다. 제한 시간 90초 후에도 남아 있으면
-   Docker stop/SIGKILL/강제 recreate를 실행하지 않는다. pause-all 후 drain하지 않으므로 기존 run 교착도 만들지 않는다.
-8. root 전용 backup을 만들고 pg_restore 목록 검증 후 명시적 `airflow db migrate` exit code와
+7. 600초 안에 drain되지 않으면 원래 admission을 먼저 복원하고 pause한 DAG만 다시 켠 뒤, 이전 기록으로 되돌리고
+   `Deployment deferred`로 거절한다. 서비스 종료·backup·migration은 하지 않는다.
+8. 실행 중 task가 없는 API/processor/scheduler에 TERM만 보내고 종료를 확인한다. 제한 시간 90초 후에도 남아 있으면
+   Docker stop/SIGKILL/강제 recreate를 실행하지 않는다.
+9. root 전용 backup을 만들고 pg_restore 목록 검증 후 명시적 `airflow db migrate` exit code와
    `db check-migrations`를 확인한다. 공식 `_AIRFLOW_DB_MIGRATE` 자동 경로는 사용하지 않는다.
-9. gate를 재확인하고 `nara_api` pool 4슬롯을 확인/설정한 뒤 모든 새 서비스를 기동한다.
-10. 이미지 일치, API 응답의 metadata/scheduler/processor heartbeat, import 오류 0, DAG 등록과 pool을 확인한다.
-    기존에 열려 있었던 admission만 복원한다. 기존 DAG pause 상태는 수정하지 않는다.
+10. gate를 재확인하고 `nara_api` pool 4슬롯을 확인/설정한 뒤 모든 새 서비스를 기동한다.
+    모든 DAG가 paused이므로 닫힌 gate 아래 due DAG가 scheduler를 종료시키는 문제가 생기지 않는다.
+11. 이미지 일치, API 응답의 metadata/scheduler/processor heartbeat, import 오류 0, DAG 등록과 pool을 확인한다.
+    기존에 열려 있었던 admission만 복원하고, **gate를 연 뒤에** 배포가 pause한 DAG만 다시 켠다.
+    운영자가 원래 pause해 둔 DAG는 건드리지 않는다. 멈췄던 DagRun은 이 시점부터 이어서 실행된다.
+
+거절·실패 사유는 이 도구가 고정 문구로 만든 `RuntimeError`만 출력한다(`Reason: ...`).
+그 밖의 예외는 `Details suppressed.`로 숨긴다. 고정 문구가 아닌 메시지는 테스트가 막는다.
 
 첫 설치는 모든 DAG가 paused이고 admission도 **닫힌 상태를 유지**한다. root 도구에서 DAG를 unpause하거나
 실제 수집을 시작하지 않는다. 따라서 초기 runtime readiness 성공은 자동 수집 허가가 아니다.
@@ -147,7 +165,10 @@ API token 만료는 3600초로 두며 무기한 token 편법은 없다. 현재 B
 `/var/lib/mate-pipelines/deployment.json`은 root 0600이며 phase/image/이전 image/backup 경로와 SHA256만 기록한다.
 진행 중 기록이 남아 있으면 다음 자동 배포는 거절한다. 파일을 삭제해 검사를 우회하지 않는다.
 
-- busy/lock 경쟁: 기존 run을 그대로 유지하며 재시도 시점을 운영자가 정한다.
+- drain 제한 시간 초과/lock 경쟁: admission과 pause를 원래대로 되돌리고 기존 run을 이어서 실행한다.
+  재시도 시점은 운영자가 정한다.
+- `phase=draining` 또는 migration 전후 실패 기록에 `paused_dags`가 남아 있으면, 그 DAG는 배포가 pause한 것이다.
+  gate가 열린 것을 확인한 뒤에만 그 목록을 unpause한다. 닫힌 gate 아래에서 unpause하지 않는다.
 - migration 이전 실패: 기존 container ID가 그대로이고 기존 runtime readiness를 다시 증명한 때만 기존 admission을 복원한다.
   복원 검증 실패 시 새 이미지로 바꾸거나 task를 강제 종료하지 않는다.
 - migration 시작 이후 실패: **이전 이미지 자동 rollback을 하지 않는다.** gate·실제 schema·backup·서비스 상태를 확인하고
@@ -321,7 +342,7 @@ processor가 모두 healthy가 되었으며 DAG 10개 모두 paused, DagRun 0개
 
 ## Backend maintenance와의 상호 배제 (MAT-269 작업본)
 
-Pipelines 자체 배포의 busy 즉시 보류 규칙은 유지한다. Backend maintenance만 검증 이미지
+Pipelines 자체 배포는 위 drain 방식으로 바뀌었다. Backend maintenance는 바꾸지 않았다. Backend maintenance만 검증 이미지
 준비 뒤 최대 600초 자연 idle을 기다리며 DAG pause는 쓰지 않는다. metadata의 기존 full
 gate SQL은 그대로 사용한다. Backend의 read-only probe 실행 전부터 `deployment.json`을
 동일 operation의 `backend-maintenance` non-ready fence로 기록하므로 Pipelines 배포와
