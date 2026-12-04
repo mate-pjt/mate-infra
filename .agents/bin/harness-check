@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# 하네스 CI 검사 목록. 하네스 스크립트를 추가·삭제·변경하면 이 파일만 고친다.
+# 하네스 CI(.github/workflows/harness-ci.yml, 아직 없음)는 이 스크립트를 부르기만 하게 둔다.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+bin=.agents/bin
+
+echo "== 문법 검사"
+for f in "$bin"/*; do
+  [ -f "$f" ] || continue
+  case "$f" in
+    *.py) python3 -B -c "import ast, sys; p = sys.argv[1]; ast.parse(open(p, encoding=\"utf-8\").read(), filename=p)" "$f" ;;
+    *.mjs | *.js)
+      if command -v node >/dev/null 2>&1; then node --check "$f"; else echo "skip(node 없음) $f"; continue; fi ;;
+    *) head -1 "$f" | grep -qE "^#!.*(bash|/sh)" || continue
+       bash -n "$f" ;;
+  esac
+  echo "ok $f"
+done
+
+echo "== PR 증거 검사 테스트"
+python3 -B "$bin/pr-evidence-test.py"
+
+echo "== workflow 회귀 테스트"
+python3 -B "$bin/pr-evidence-workflow-test.py"
+
+echo "Harness checks passed."

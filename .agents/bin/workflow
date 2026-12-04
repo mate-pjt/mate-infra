@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Mate infra workflow: 현재 pstack 플레이북을 기록하고 commit 전 PR 크기와 화면 증거를 검사한다.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT_KEY="$(printf '%s' "$ROOT_DIR" | cksum | awk '{print $1}')"
+STATE_BASE="/tmp"
+[[ "$(uname -s)" != "Darwin" ]] || STATE_BASE="/private/tmp"
+STATE_DIR="${MATE_WORKFLOW_STATE_DIR:-$STATE_BASE/mate-infra-workflow-$ROOT_KEY}"
+STATE_FILE="$STATE_DIR/current-workflow"
+PLAN_FILE="${MATE_IMPLEMENTATION_PLAN_FILE:-$ROOT_DIR/.agents/local/plan.md}"
+BASE_REF="${MATE_WORKFLOW_BASE_REF:-origin/main}"
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage:
+  .agents/bin/workflow {feature|bug-fix|refactoring|perf-issue|investigation|multi-phase-plan|harness-maintenance}
+  .agents/bin/workflow status
+  .agents/bin/workflow check
+  .agents/bin/workflow guard commit
+USAGE
+}
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+plan_value() {
+  [[ -f "$PLAN_FILE" ]] || return 0
+  # 주석은 값 맨 앞이나 공백 뒤의 '# '(# 다음 공백)부터다. '#149'처럼 붙은 '#'은 값으로 보존한다.
+  sed -n "s/^$1:[[:space:]]*//p" "$PLAN_FILE" | head -n 1 | tr -d '\r' \
+    | sed -E 's/(^|[[:space:]])#[[:space:]].*$//; s/[[:space:]]+$//'
+}
+
+# plan의 Plane key(MATEP-n) 또는 task key(TASK-YYYYMMDD-slug)를 작업 식별자로 쓴다.
+plan_key() {
+  local key
+  key="$(plan_value plane_issue)"
+  if [[ -n "$key" ]]; then
+    [[ "$key" =~ ^MATEP-[0-9]+$ ]] && printf '%s\n' "$key"
+    return 0
+  fi
+  key="$(plan_value task_key)"
+  [[ "$key" =~ ^TASK-[0-9]{8}-[A-Za-z0-9_-]+$ ]] && printf '%s\n' "$key"
+  return 0
+}
+
+branch_name() {
+  if [[ -n "${MATE_WORKFLOW_BRANCH_NAME+x}" ]]; then
+    printf '%s\n' "$MATE_WORKFLOW_BRANCH_NAME"
+  else
+    git -C "$ROOT_DIR" branch --show-current 2>/dev/null || true
+  fi
+}
+
+current_workflow() { [[ -s "$STATE_FILE" ]] && head -n 1 "$STATE_FILE" || true; }
+
+harness_path_allowed() {
+  case "${1#./}" in
+    AGENTS.md|CLAUDE.md|.agents/*|.github/workflows/harness-ci.yml|.github/pull_request_template.md) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_harness_diff() {
+  local base changed untracked path
+  base="$(git -C "$ROOT_DIR" merge-base HEAD "$BASE_REF")" || die "base ref not found: $BASE_REF (git fetch origin)"
+  changed="$(git -C "$ROOT_DIR" diff --name-only "$base")" || die "git diff failed against $base"
+  untracked="$(git -C "$ROOT_DIR" ls-files --others --exclude-standard)" || die "git ls-files failed"
+  while IFS= read -r path; do
+    [[ -z "$path" ]] || harness_path_allowed "$path" || die "harness maintenance cannot change product path: $path"
+  done < <(printf '%s\n%s\n' "$changed" "$untracked" | sort -u)
+}
+
+# plan이 key를 갖고 branch 이름이 같은 key를 포함하는지 확인한다.
+validate_plan_and_branch() {
+  local key branch
+  [[ -f "$PLAN_FILE" ]] || die "plan not found: $PLAN_FILE (형식은 AGENTS.md '작업 방식' 3번)"
+  key="$(plan_key)"
+  [[ -n "$key" ]] || die "plan requires plane_issue: MATEP-n or task_key: TASK-YYYYMMDD-slug"
+  branch="$(branch_name)"
+  # task key는 branch 마지막 경로와 정확히 같아야 하고, Plane key는 앞뒤가 경계(/, _, -, 끝)인 토큰이어야 한다.
+  if [[ "$key" == TASK-* ]]; then
+    [[ "${branch##*/}" == "$key" ]] || die "branch '$branch' must end with task key '$key'"
+  else
+    [[ "$branch" =~ (^|[/_-])$key($|[/_-]) ]] || die "branch '$branch' must include plan key '$key' as a whole token"
+  fi
+}
+
+check_workflow() {
+  local workflow
+  workflow="$(current_workflow)"
+  case "$workflow" in
+    investigation|multi-phase-plan) ;;
+    feature|bug-fix|refactoring|perf-issue) validate_plan_and_branch ;;
+    harness-maintenance) validate_harness_diff ;;
+    *) die "no active workflow. Start one with .agents/bin/workflow <pstack playbook> (feature, bug-fix, refactoring, perf-issue, investigation, multi-phase-plan) or harness-maintenance." ;;
+  esac
+  echo "Workflow check passed: workflow=$workflow key=$(plan_key)"
+}
+
+guard_commit() {
+  local workflow key type base
+  check_workflow >/dev/null
+  workflow="$(current_workflow)"
+  case "$workflow" in
+    feature|bug-fix|refactoring|perf-issue|harness-maintenance) ;;
+    *) die "commit guard runs only in a code playbook (feature, bug-fix, refactoring, perf-issue) or harness-maintenance." ;;
+  esac
+  validate_plan_and_branch
+  key="$(plan_key)"
+  type="$(plan_value pr_type)"
+  if [[ -z "$type" ]]; then
+    case "$workflow" in
+      feature) type="feature" ;;
+      bug-fix|perf-issue) type="fix" ;;
+      refactoring) type="refactor" ;;
+      harness-maintenance) type="harness" ;;
+    esac
+  fi
+  git -C "$ROOT_DIR" rev-parse --verify --quiet "$BASE_REF" >/dev/null || die "base ref not found: $BASE_REF (git fetch origin)"
+  base="$(git -C "$ROOT_DIR" merge-base HEAD "$BASE_REF")"
+  python3 "$ROOT_DIR/.agents/bin/pr-size.py" --root "$ROOT_DIR" --base "$base" --type "$type" --exception "$(plan_value size_exception)"
+  python3 "$ROOT_DIR/.agents/bin/pr-evidence.py" --manifest "${MATE_PR_EVIDENCE_FILE:-$ROOT_DIR/.agents/local/pr-evidence/$key.json}" \
+    --issue "$key" --head "$(git -C "$ROOT_DIR" rev-parse HEAD)" --root "$ROOT_DIR"
+  echo "Commit guard passed: workflow=$workflow key=$key"
+}
+
+start_workflow() {
+  local workflow="$1"
+  mkdir -p "$STATE_DIR"
+  printf '%s\n' "$workflow" > "$STATE_FILE"
+  local file=".agents/pstack/skills/poteto-mode/SKILL.md, then .agents/pstack/skills/poteto-mode/playbooks/$workflow.md"
+  [[ "$workflow" != "harness-maintenance" ]] || file="AGENTS.md (harness paths only: AGENTS.md, CLAUDE.md, .agents/**, .github/workflows/harness-ci.yml, .github/pull_request_template.md)"
+  echo "workflow: $workflow"
+  echo "read: $file"
+  echo "plan: $PLAN_FILE"
+}
+
+case "${1:-}" in
+  feature|bug-fix|refactoring|perf-issue|investigation|multi-phase-plan|harness-maintenance) start_workflow "$1" ;;
+  status) echo "workflow: $(current_workflow)"; echo "plan: $PLAN_FILE"; echo "key: $(plan_key)" ;;
+  check) check_workflow ;;
+  guard)
+    [[ "${2:-}" == "commit" ]] || { usage; exit 2; }
+    guard_commit
+    ;;
+  *) usage; exit 2 ;;
+esac

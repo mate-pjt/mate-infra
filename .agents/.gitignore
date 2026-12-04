@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+# 루트 .gitignore의 bin/ 규칙에서 하네스 도구는 뺀다.
+!bin/
