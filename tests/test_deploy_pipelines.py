@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import re
 import subprocess
 import time
 import uuid
@@ -109,7 +110,99 @@ def test_busy_or_unknown_state_never_closes_gate(state):
     deployment.sql = sql
     with pytest.raises(RuntimeError):
         deployment.close_gate()
-    assert calls == [deploy.BUSY_SQL]
+    assert calls == [deploy.EXECUTING_SQL]
+
+
+def test_drained_gate_only_swaps_the_recheck_and_keeps_reviewed_triggers(monkeypatch):
+    monkeypatch.setattr(deploy, "ROOT", ROOT / "ops")
+    original = (ROOT / "ops/airflow_runtime/close_admission.sql").read_text()
+    drained = deploy.drained_gate_sql()
+    assert original.count(deploy.IDLE_CHECK) == 1
+    assert drained == original.replace(deploy.IDLE_CHECK, deploy.DRAINED_CHECK)
+    assert drained.index("LOCK TABLE public.dag_run") < drained.index("LOCK TABLE public.dag IN")
+    assert drained.index("LOCK TABLE public.dag IN") < drained.index("CREATE TRIGGER")
+    # 실행 중으로 보는 상태는 남기고, DB에 멈춰 있을 수 있는 상태만 허용한다.
+    for executing in ("running", "queued", "restarting", "deferred"):
+        assert executing not in deploy.RESTING_TASK_STATES
+    assert "NOT is_paused" in deploy.DRAINED_CHECK and "NOT is_paused" in deploy.EXECUTING_SQL
+
+
+def test_changed_reviewed_gate_sql_is_refused(tmp_path, monkeypatch):
+    (tmp_path / "airflow_runtime").mkdir()
+    (tmp_path / "airflow_runtime/close_admission.sql").write_text("BEGIN; COMMIT;")
+    monkeypatch.setattr(deploy, "ROOT", tmp_path)
+    with pytest.raises(RuntimeError, match="Reviewed admission SQL changed"):
+        deploy.drained_gate_sql()
+
+
+@pytest.mark.parametrize("value", ['["ok", "bad\'id"]', '{"a": 1}', "[1]", '["' + "x" * 251 + '"]'])
+def test_unexpected_dag_identifiers_are_never_written_back(value):
+    deployment = deploy.Deployment(IMAGE, {})
+    calls = []
+    deployment.sql = lambda text: calls.append(text) or value
+    with pytest.raises(RuntimeError, match="Unexpected DAG identifier"):
+        deployment.active_dags()
+    with pytest.raises(RuntimeError, match="Unexpected DAG identifier"):
+        deployment.set_paused(["ok", "bad'id"], True)
+    assert calls == [deploy.ACTIVE_DAGS_SQL]
+
+
+def test_drain_waits_for_executing_tasks_then_refuses_after_window(monkeypatch):
+    monkeypatch.setattr(deploy, "ROOT", ROOT / "ops")
+    deployment = deploy.Deployment(IMAGE, {})
+    answers = iter(["2", "1", "0"])
+    calls = []
+
+    def sql(text):
+        calls.append(text)
+        if text == deploy.EXECUTING_SQL:
+            return next(answers, "0")
+        if text == deploy.GATE_SQL:
+            return "2"
+        return ""
+
+    deployment.sql = sql
+    monkeypatch.setattr(deploy.time, "sleep", lambda seconds: None)
+    deployment.drain()
+    assert calls.count(deploy.drained_gate_sql()) == 1
+    deployment.sql = lambda text: "1"
+    ticks = iter([0, 100, deploy.DRAIN_SECONDS + 1])
+    monkeypatch.setattr(deploy.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(RuntimeError, match="after the drain window"):
+        deployment.drain()
+
+
+def test_only_this_module_fixed_runtime_errors_are_shown():
+    def module_error():
+        try:
+            deploy.validate_image("bad")
+        except RuntimeError as error:
+            return error
+
+    assert deploy.safe_reason(module_error()).startswith("Exactly one immutable")
+    for error in (ValueError("secret-value"), KeyError("secret-value"), OSError("secret-value")):
+        try:
+            raise error
+        except Exception as caught:
+            assert deploy.safe_reason(caught) == "Details suppressed."
+    try:
+        raise RuntimeError("secret-value")
+    except RuntimeError as caught:
+        assert deploy.safe_reason(caught) == "Details suppressed."
+
+
+def test_every_module_runtime_error_message_is_a_fixed_string():
+    import ast
+
+    tree = ast.parse((ROOT / "ops/deploy_pipelines.py").read_text())
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "RuntimeError"
+        ):
+            assert len(node.args) == 1 and isinstance(node.args[0], ast.Constant), ast.unparse(node)
+            assert isinstance(node.args[0].value, str)
 
 
 def test_gate_installation_requires_transaction_lock_and_recheck():
@@ -184,6 +277,9 @@ class SyntheticDeployment(deploy.Deployment):
         self.current_image = deploy.REPOSITORY + "@sha256:" + "b" * 64
         self.busy = False
         self.fail_at = None
+        # 운영과 같이 일부 DAG만 켜져 있고, 끝나지 않은 DagRun은 멈춘 채 남을 수 있다.
+        self.active = ["mate-base-amount-recheck", "nara_bid_backfill_sync"]
+        self.paused = set()
 
     def containers(self):
         result = {
@@ -208,7 +304,22 @@ class SyntheticDeployment(deploy.Deployment):
         if value == deploy.GATE_SQL:
             return "2" if self.closed else "0"
         if value == deploy.BUSY_SQL:
-            return "1" if self.busy else "0"
+            raise AssertionError("Pipelines deploy must not wait for DagRun completion")
+        if value == deploy.EXECUTING_SQL:
+            unpaused = [dag for dag in self.active if dag not in self.paused]
+            return "1" if self.busy or unpaused else "0"
+        if value == deploy.ACTIVE_DAGS_SQL:
+            return json.dumps([dag for dag in self.active if dag not in self.paused])
+        if value.startswith("UPDATE public.dag SET is_paused="):
+            names = set(re.findall(r"'([^']+)'", value))
+            if "is_paused=true" in value:
+                self.events.append(("pause",))
+                self.paused |= names
+            else:
+                assert not self.closed, "DAG must never be unpaused under a closed gate"
+                self.events.append(("unpause",))
+                self.paused -= names
+            return ""
         if "to_regclass" in value:
             return "t"
         if "CREATE TRIGGER" in value:
@@ -267,23 +378,77 @@ def test_success_orders_idle_backup_migrate_health_and_restore_gate(synthetic_de
         if event[:6] == ("run", "--rm", "--no-deps", "admin", "db", "migrate")
     )
     assert (
-        events.index(("close",)) < events.index(("stop",)) < events.index(("backup",)) < migration
+        events.index(("pause",))
+        < events.index(("close",))
+        < events.index(("stop",))
+        < events.index(("backup",))
+        < migration
     )
     assert migration < events.index(("ready",)) < events.index(("open",))
-    assert not deployment.closed
-    assert json.loads((directory / "deployment.json").read_text())["phase"] == "ready"
+    assert events.index(("open",)) < events.index(("unpause",))
+    assert not deployment.closed and not deployment.paused
+    record = json.loads((directory / "deployment.json").read_text())
+    assert record["phase"] == "ready" and "paused_dags" not in record
     assert not any(event[0] == "up" and "metadata" in event for event in events)
 
 
-def test_busy_deploy_does_not_stop_pause_migrate_or_change_state(synthetic_deployment):
+def test_long_dag_runs_do_not_block_deploy_once_executing_tasks_finish(
+    synthetic_deployment, monkeypatch
+):
+    deployment, directory = synthetic_deployment
+    checks = iter([True, True, False])
+    original = deployment.sql
+
+    def sql(value):
+        # pause 뒤에도 잠깐 task가 실행 중이다가 끝난다. 끝나지 않은 DagRun은 계속 남아 있다.
+        if value == deploy.EXECUTING_SQL and deployment.paused:
+            deployment.busy = next(checks, False)
+        return original(value)
+
+    deployment.sql = sql
+    monkeypatch.setattr(deploy.time, "sleep", lambda seconds: None)
+    deployment.run(secrets())
+    assert json.loads((directory / "deployment.json").read_text())["phase"] == "ready"
+    assert deployment.events.count(("pause",)) == 1 and deployment.events.count(("unpause",)) == 1
+
+
+def test_drain_timeout_restores_pause_and_state_without_stop_or_migration(
+    synthetic_deployment, monkeypatch
+):
     deployment, directory = synthetic_deployment
     before = (directory / "deployment.json").read_bytes()
     deployment.busy = True
-    with pytest.raises(RuntimeError, match="deferred"):
+    ticks = iter([0, deploy.DRAIN_SECONDS + 1])
+    monkeypatch.setattr(deploy.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(RuntimeError, match="after the drain window") as error:
         deployment.run(secrets())
+    assert deploy.safe_reason(error.value).startswith("Deployment deferred")
     assert before == (directory / "deployment.json").read_bytes()
-    assert not deployment.closed
+    assert not deployment.closed and not deployment.paused
+    assert deployment.events.index(("pause",)) < deployment.events.index(("unpause",))
     assert ("stop",) not in deployment.events and ("backup",) not in deployment.events
+
+
+def test_failed_drain_restoration_keeps_paused_list_in_durable_record(
+    synthetic_deployment, monkeypatch
+):
+    deployment, directory = synthetic_deployment
+    deployment.busy = True
+    ticks = iter([0, deploy.DRAIN_SECONDS + 1])
+    monkeypatch.setattr(deploy.time, "monotonic", lambda: next(ticks))
+    original = deployment.set_paused
+
+    def set_paused(dags, paused):
+        if not paused:
+            raise RuntimeError("fixture")
+        return original(dags, paused)
+
+    deployment.set_paused = set_paused
+    with pytest.raises(RuntimeError, match="restoration failed"):
+        deployment.run(secrets())
+    record = json.loads((directory / "deployment.json").read_text())
+    assert record["phase"] == "draining"
+    assert record["paused_dags"] == ["mate-base-amount-recheck", "nara_bid_backfill_sync"]
 
 
 def test_migration_failure_preserves_closed_gate_and_never_blind_rolls_back(synthetic_deployment):
@@ -292,9 +457,11 @@ def test_migration_failure_preserves_closed_gate_and_never_blind_rolls_back(synt
     with pytest.raises(RuntimeError, match="incomplete"):
         deployment.run(secrets())
     assert deployment.closed
-    assert ("open",) not in deployment.events
+    assert ("open",) not in deployment.events and ("unpause",) not in deployment.events
     assert not any(event[0] in {"up", "start"} for event in deployment.events)
-    assert json.loads((directory / "deployment.json").read_text())["phase"] == "migration-started"
+    record = json.loads((directory / "deployment.json").read_text())
+    assert record["phase"] == "migration-started"
+    assert record["paused_dags"] == ["mate-base-amount-recheck", "nara_bid_backfill_sync"]
 
 
 def test_backup_failure_restores_old_gate_only_after_verified_old_health(
@@ -311,7 +478,8 @@ def test_backup_failure_restores_old_gate_only_after_verified_old_health(
     with pytest.raises(RuntimeError, match="previous runtime restored"):
         deployment.run(secrets())
     assert deployment.events.index(("ready",)) < deployment.events.index(("open",))
-    assert not deployment.closed
+    assert deployment.events.index(("open",)) < deployment.events.index(("unpause",))
+    assert not deployment.closed and not deployment.paused
     assert (
         json.loads((directory / "deployment.json").read_text())["image"] == deployment.current_image
     )
@@ -320,9 +488,11 @@ def test_backup_failure_restores_old_gate_only_after_verified_old_health(
 def test_existing_closed_admission_is_not_implicitly_activated(synthetic_deployment):
     deployment, directory = synthetic_deployment
     deployment.closed = True
+    deployment.active = []
     deployment.run(secrets())
     assert deployment.closed
     assert ("open",) not in deployment.events
+    assert ("pause",) not in deployment.events and ("unpause",) not in deployment.events
     assert json.loads((directory / "deployment.json").read_text())["admission_closed"] is True
 
 
@@ -343,7 +513,7 @@ def test_final_checkpoint_failure_never_claims_open_admission_is_closed(
     assert "admission closed" not in str(error.value)
     assert not deployment.closed
     assert deployment.current_image == IMAGE
-    assert deployment.events[-1] == ("open",)
+    assert deployment.events[-2:] == [("open",), ("unpause",)]
     assert json.loads((directory / "deployment.json").read_text())["phase"] == "restoring-admission"
 
 
@@ -723,6 +893,218 @@ def test_real_airflow_321_gate_migration_and_due_crash_regression(
             subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=20)
     if not unpaused_due:
         sql((ROOT / "ops/airflow_runtime/open_admission.sql").read_text())
+
+
+DRAIN_FIXTURE_DAG = """
+import time
+from datetime import datetime
+
+from airflow.sdk import dag, task
+
+
+@dag(
+    dag_id="mate_drain_fixture",
+    schedule=None,
+    start_date=datetime(2026, 1, 1),
+    catchup=False,
+    max_active_tasks=2,
+)
+def mate_drain_fixture():
+    @task
+    def items():
+        return list(range(16))
+
+    @task
+    def work(item):
+        time.sleep(3)
+        return item
+
+    @task
+    def done(values):
+        assert sorted(values) == list(range(16))
+
+    done(work.expand(item=items()))
+
+
+mate_drain_fixture()
+"""
+
+
+def test_real_airflow_321_frozen_run_survives_drained_restart_and_resumes(
+    metadata_pg, tmp_path, monkeypatch
+):
+    """긴 DagRun 도중 pause→task drain→gate→서비스 교체→gate 해제→unpause 뒤 이어서 끝나는지 본다."""
+    sql, args = metadata_pg
+    sql("DROP TABLE public.task_instance, public.dag_run;")
+    sql(
+        "CREATE ROLE mate_airflow LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'fixture'; "
+        "ALTER SCHEMA public OWNER TO mate_airflow; "
+        "GRANT CONNECT, TEMPORARY ON DATABASE mate_airflow TO mate_airflow;"
+    )
+    dags = tmp_path / "dags"
+    dags.mkdir()
+    dags.chmod(0o755)
+    (dags / "mate_drain_fixture.py").write_text(DRAIN_FIXTURE_DAG)
+    (dags / "mate_drain_fixture.py").chmod(0o644)
+    container = args[3]
+    environment = {
+        "AIRFLOW_HOME": "/tmp/airflow",
+        "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN": "postgresql+psycopg2://mate_airflow:fixture@127.0.0.1/mate_airflow",
+        "AIRFLOW__CORE__FERNET_KEY": secrets()["fernet_key"],
+        "AIRFLOW__API_AUTH__JWT_SECRET": "j" * 32,
+        "AIRFLOW__CORE__AUTH_MANAGER": "airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager",
+        "AIRFLOW__CORE__DAGS_FOLDER": "/opt/fixture-dags",
+    }
+    image = subprocess.check_output(
+        ["docker", "image", "inspect", "mate-pipelines:mat242-runtime", "--format", "{{.Id}}"],
+        text=True,
+    ).strip()
+    isolated = [
+        "--pull",
+        "never",
+        "--network",
+        "container:" + container,
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,nosuid,size=512m",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "-v",
+        str(dags) + ":/opt/fixture-dags:ro",
+    ]
+    command = ["docker", "run", "--rm", *isolated]
+    for key, value in environment.items():
+        command.extend(["-e", key + "=" + value])
+    command.append(image)
+    subprocess.run([*command, "db", "migrate"], check=True, capture_output=True, timeout=180)
+    service_environment = environment | {
+        "MATE_BACKEND_BASE_URL": "https://api.mate-bid.com",
+        "MATE_BACKEND_INGESTION_TOKEN": "fixture-not-a-token",
+        "NARA_SERVICE_KEY": "fixture-not-a-key",
+        "AIRFLOW__API__SECRET_KEY": "s" * 32,
+        "AIRFLOW__API_AUTH__JWT_EXPIRATION_TIME": "3600",
+        "AIRFLOW__CORE__EXECUTION_API_SERVER_URL": "http://127.0.0.1:8080/execution/",
+    }
+    started = []
+
+    def value(text):
+        return sql(text).stdout.strip()
+
+    def launch(generation):
+        names = []
+        for role in ("api-server", "scheduler", "dag-processor"):
+            name = f"{container}-{generation}-{role}"
+            run = ["docker", "run", "-d", "--name", name, *isolated]
+            for key, item in service_environment.items():
+                run.extend(["-e", key + "=" + item])
+            subprocess.run([*run, image, role], check=True, capture_output=True, timeout=30)
+            started.append(name)
+            names.append(name)
+        return names
+
+    def ready(names, seconds=180):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            result = subprocess.run(
+                ["docker", "exec", "-i", names[0], "python", "-"],
+                input=(ROOT / "ops/airflow_runtime/readiness.py").read_text(),
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            if (
+                result.returncode == 0
+                and value("SELECT count(*) FROM public.dag WHERE dag_id='mate_drain_fixture';")
+                == "1"
+            ):
+                return
+            time.sleep(2)
+        for name in names:
+            logs = subprocess.run(
+                ["docker", "logs", "--tail", "20", name], text=True, capture_output=True
+            )
+            print(name, logs.stdout[-3000:], logs.stderr[-3000:])
+        pytest.fail("Isolated Airflow services did not become ready")
+
+    def wait_for(query, expected, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if value(query) == expected:
+                return
+            time.sleep(1)
+        pytest.fail(f"Timed out waiting for {query!r} == {expected!r}: {value(query)!r}")
+
+    def running(name):
+        state = json.loads(
+            subprocess.check_output(
+                ["docker", "inspect", "--format", "{{json .State}}", name], text=True
+            )
+        )
+        return state["Running"], state["ExitCode"]
+
+    monkeypatch.setattr(deploy, "ROOT", ROOT / "ops")
+    deployment = deploy.Deployment(IMAGE, {})
+    deployment.sql = value
+    work_done = (
+        "SELECT count(*) FROM public.task_instance WHERE task_id='work' AND state='success';"
+    )
+    try:
+        first = launch("g1")
+        ready(first)
+        deployment.set_paused(["mate_drain_fixture"], False)
+        subprocess.run(
+            ["docker", "exec", first[0], "airflow", "dags", "trigger", "mate_drain_fixture"],
+            check=True,
+            capture_output=True,
+            timeout=120,
+        )
+        deadline = time.monotonic() + 180
+        while int(value(work_done) or 0) < 3:
+            if time.monotonic() >= deadline:
+                pytest.fail("Fixture run never reached the middle of its mapped work")
+            time.sleep(1)
+
+        # 운영 배포와 같은 함수로 멈추고 drain한다. DagRun 종료를 기다리지 않는다.
+        assert deployment.active_dags() == ["mate_drain_fixture"]
+        deployment.set_paused(["mate_drain_fixture"], True)
+        deployment.drain()
+        assert deployment.gate()
+        assert value("SELECT state FROM public.dag_run;") == "running"
+        frozen = int(value(work_done))
+        assert 3 <= frozen < 16
+        assert value(deploy.BUSY_SQL) != "0"  # 예전 기준이었다면 영원히 배포할 수 없던 상태다.
+
+        for name in first:
+            subprocess.run(
+                ["docker", "kill", "--signal=TERM", name], check=True, capture_output=True
+            )
+        for name in first:
+            deadline = time.monotonic() + 90
+            while running(name)[0]:
+                if time.monotonic() >= deadline:
+                    pytest.fail(f"{name} did not stop on TERM")
+                time.sleep(1)
+
+        # 새 세대가 닫힌 gate 아래에서 멈춘 run을 보고도 죽지 않아야 한다.
+        second = launch("g2")
+        ready(second)
+        time.sleep(45)
+        assert all(running(name) == (True, 0) for name in second)
+        assert value("SELECT state FROM public.dag_run;") == "running"
+        assert int(value(work_done)) == frozen
+        assert deployment.gate()
+
+        sql((ROOT / "ops/airflow_runtime/open_admission.sql").read_text())
+        deployment.set_paused(["mate_drain_fixture"], False)
+        wait_for("SELECT state FROM public.dag_run;", "success", 240)
+        assert value(work_done) == "16"
+        # 실행 중 task를 끊지 않았으므로 어떤 task도 다시 실행되지 않았다.
+        assert value("SELECT max(try_number) FROM public.task_instance;") == "1"
+    finally:
+        for name in started:
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=20)
 
 
 def test_backend_gate_owns_exact_transaction_identity_and_preserves_foreign_reinstall(
