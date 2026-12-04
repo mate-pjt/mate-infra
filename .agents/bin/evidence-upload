@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# 화면 증거 파일을 공유 Google Drive 폴더(<remote>/<key>/<UTC 시각>/)에 올리고 파일별 "경로, sha256, 보기 링크"를 출력한다.
+# 폴더는 링크가 있는 누구나 볼 수 있다. 합성 데이터 화면만 올리고 실제 계정·토큰·개인정보가 보이는 캡처는 올리지 않는다.
+set -euo pipefail
+
+REMOTE="${MATE_EVIDENCE_REMOTE:-mate-evidence:mate-evidence}"
+RCLONE="${MATE_EVIDENCE_RCLONE:-rclone}"
+
+[[ $# -ge 2 ]] || { echo "Usage: .agents/bin/evidence-upload <MATEP-n|TASK-YYYYMMDD-slug> <file>..." >&2; exit 2; }
+key="$1"; shift
+[[ "$key" =~ ^(MATEP-[0-9]+|TASK-[0-9]{8}-[A-Za-z0-9_-]+)$ ]] || { echo "ERROR: invalid key: $key" >&2; exit 2; }
+command -v "$RCLONE" >/dev/null 2>&1 || { echo "ERROR: rclone not found (set MATE_EVIDENCE_RCLONE)" >&2; exit 1; }
+for f in "$@"; do [[ -f "$f" && ! -L "$f" ]] || { echo "ERROR: not a regular file: $f" >&2; exit 1; }; done
+
+dest="$REMOTE/$key/$(date -u +%Y%m%dT%H%M%SZ)"
+for f in "$@"; do
+  "$RCLONE" copyto "$f" "$dest/$(basename "$f")" 2> >(grep -v "shared Google Drive client_id" >&2)
+done
+listing="$("$RCLONE" lsjson "$dest" 2> >(grep -v "shared Google Drive client_id" >&2))"
+for f in "$@"; do
+  name="$(basename "$f")"
+  id="$(printf '%s' "$listing" | python3 -c 'import json,sys; n=sys.argv[1]; print(next(x["ID"] for x in json.load(sys.stdin) if x["Name"]==n))' "$name")"
+  printf '%s\t%s\thttps://drive.google.com/file/d/%s/view\n' "$(cd "$(dirname "$f")" && pwd)/$name" "$( { command -v sha256sum >/dev/null && sha256sum "$f" || shasum -a 256 "$f"; } | cut -d" " -f1)" "$id"
+done
