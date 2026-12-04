@@ -135,8 +135,10 @@ DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하�
 5. 켜진 DAG가 0개이고 실행 중 task가 0개가 될 때까지 최대 600초 기다린다. 멈춰 있어도 되는 task 상태는
    terminal, NULL, `scheduled`, `up_for_retry`, `up_for_reschedule`뿐이다. `queued`, `running`, `restarting`,
    `deferred`와 알 수 없는 상태는 실행 중으로 본다. 끝나지 않은 DagRun은 남아 있어도 된다.
-6. `dag_run`/`task_instance`에 짧은 ACCESS EXCLUSIVE lock, `dag`에 SHARE lock을 잡고 같은 drain 검사를
-   한 트랜잭션 안에서 다시 한 뒤 두 테이블 INSERT/UPDATE/DELETE admission trigger를 설치한다.
+6. scheduler와 같은 순서로 `dag`에 SHARE lock, `dag_run`/`task_instance`에 짧은 ACCESS EXCLUSIVE lock을 잡고
+   같은 drain 검사를 한 트랜잭션 안에서 다시 한 뒤 두 테이블 INSERT/UPDATE/DELETE admission trigger를 설치한다.
+   재시도는 "실행 중 task가 남음"과 "설치 트랜잭션이 rollback되어 gate가 열린 채임"일 때만 한다.
+   gate가 닫혔거나 알 수 없는 상태에서 난 오류, SQL 불일치는 기다리지 않고 바로 7번 복구로 간다.
    trigger 설치부는 검토한 `close_admission.sql` 그대로이고 재검사 조건만 바꾼다. 원본 SQL이 바뀌면 배포를 거절한다.
    API/manual trigger, scheduler 생성, CLI task clear도 metadata 쓰기 경계에서 거절된다. 3초 lock timeout은 fail-closed다.
    이는 승인된 코드/운영자가 gate를 임의 해제하지 않는다는 신뢰 경계이며 악의적인 DB owner 방어 도구는 아니다.

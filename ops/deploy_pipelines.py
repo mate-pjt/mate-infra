@@ -48,7 +48,8 @@ EXECUTING_SQL = f"""
 SELECT (SELECT count(*) FROM public.dag WHERE NOT is_paused) + (SELECT count(*) FROM
 public.task_instance WHERE state IS NOT NULL AND state NOT IN ({_RESTING}));
 """
-IDLE_CHECK = """DO $$ BEGIN
+IDLE_CHECK = """LOCK TABLE public.dag_run, public.task_instance IN ACCESS EXCLUSIVE MODE;
+DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM public.dag_run WHERE state IS NULL OR state NOT IN ('success', 'failed'))
      OR EXISTS (SELECT 1 FROM public.task_instance WHERE state IS NULL OR state NOT IN
        ('success', 'failed', 'skipped', 'upstream_failed', 'removed')) THEN
@@ -56,7 +57,9 @@ IDLE_CHECK = """DO $$ BEGIN
   END IF;
 END $$;
 """
+# scheduler와 같은 dag → dag_run/task_instance 순서로 잠가 lock 순환을 만들지 않는다.
 DRAINED_CHECK = f"""LOCK TABLE public.dag IN SHARE MODE;
+LOCK TABLE public.dag_run, public.task_instance IN ACCESS EXCLUSIVE MODE;
 DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM public.dag WHERE NOT is_paused)
      OR EXISTS (SELECT 1 FROM public.task_instance WHERE state IS NOT NULL AND state NOT IN
@@ -305,16 +308,31 @@ class Deployment:
             self.sql(f"UPDATE public.dag SET is_paused={value} WHERE dag_id IN ({names});")
 
     def drain(self):
-        """새 task 시작이 멈춘 상태에서 실행 중 task만 끝나길 기다린 뒤 gate를 닫는다."""
+        """새 task 시작이 멈춘 상태에서 실행 중 task만 끝나길 기다린 뒤 gate를 닫는다.
+
+        재시도하는 경우는 두 가지뿐이다: 실행 중 task가 남아 있음, gate 설치 트랜잭션이
+        rollback되어 gate가 여전히 열려 있음(재검사 실패·lock timeout). 그 밖의 오류는
+        기다리지 않고 바로 올려 run()이 admission과 pause를 즉시 되돌리게 한다.
+        """
+        script = drained_gate_sql()
         deadline = time.monotonic() + DRAIN_SECONDS
         while True:
-            try:
-                return self.close_gate()
-            except RuntimeError:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(
-                        "Deployment deferred: tasks were still executing after the drain window."
-                    ) from None
+            if self.sql(EXECUTING_SQL) == "0":
+                try:
+                    self.sql(script)
+                except RuntimeError:
+                    if self.gate():
+                        raise RuntimeError(
+                            "Admission gate closed without a proven drain; restoring."
+                        ) from None
+                else:
+                    if not self.gate() or self.sql(EXECUTING_SQL) != "0":
+                        raise RuntimeError("Could not prove closed admission and drained tasks.")
+                    return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "Deployment deferred: tasks were still executing after the drain window."
+                )
             time.sleep(5)
 
     def release(self, dags, was_closed):

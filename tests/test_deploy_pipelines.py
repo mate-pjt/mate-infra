@@ -119,8 +119,10 @@ def test_drained_gate_only_swaps_the_recheck_and_keeps_reviewed_triggers(monkeyp
     drained = deploy.drained_gate_sql()
     assert original.count(deploy.IDLE_CHECK) == 1
     assert drained == original.replace(deploy.IDLE_CHECK, deploy.DRAINED_CHECK)
-    assert drained.index("LOCK TABLE public.dag_run") < drained.index("LOCK TABLE public.dag IN")
-    assert drained.index("LOCK TABLE public.dag IN") < drained.index("CREATE TRIGGER")
+    # scheduler와 같은 순서(dag → dag_run/task_instance)로 잠가 lock 순환을 만들지 않는다.
+    assert drained.index("LOCK TABLE public.dag IN") < drained.index("LOCK TABLE public.dag_run")
+    assert drained.count("LOCK TABLE public.dag_run") == 1
+    assert drained.index("LOCK TABLE public.dag_run") < drained.index("CREATE TRIGGER")
     # 실행 중으로 보는 상태는 남기고, DB에 멈춰 있을 수 있는 상태만 허용한다.
     for executing in ("running", "queued", "restarting", "deferred"):
         assert executing not in deploy.RESTING_TASK_STATES
@@ -170,6 +172,83 @@ def test_drain_waits_for_executing_tasks_then_refuses_after_window(monkeypatch):
     monkeypatch.setattr(deploy.time, "monotonic", lambda: next(ticks))
     with pytest.raises(RuntimeError, match="after the drain window"):
         deployment.drain()
+
+
+class DrainModel:
+    """gate 설치 결과와 재확인 응답을 조절하는 drain 전용 SQL 모델."""
+
+    def __init__(self, install, gate_after, executing_after="0"):
+        self.install, self.gate_after, self.executing_after = install, gate_after, executing_after
+        self.installs = 0
+
+    def __call__(self, text):
+        if text == deploy.EXECUTING_SQL:
+            return "0" if not self.installs else self.executing_after
+        if text == deploy.GATE_SQL:
+            return self.gate_after if self.installs else "0"
+        self.installs += 1
+        if self.install == "fail":
+            raise RuntimeError("Deployment command failed; sensitive output suppressed.")
+        return ""
+
+
+@pytest.mark.parametrize(
+    "model, message",
+    [
+        # gate는 닫혔는데 사후 재확인이 실패하면 기다리지 않고 바로 되돌린다.
+        (DrainModel("ok", "2", executing_after="1"), "Could not prove closed admission"),
+        (DrainModel("ok", "0"), "Could not prove closed admission"),
+        # 설치 명령이 실패했는데 gate가 닫혀 있으면(timeout 뒤 commit 등) 바로 되돌린다.
+        (DrainModel("fail", "2"), "closed without a proven drain"),
+        # 일부 trigger만 남은 gate는 알 수 없는 상태이므로 바로 올린다.
+        (DrainModel("fail", "unknown"), "Partial/unknown admission gate"),
+    ],
+)
+def test_drain_raises_at_once_when_gate_may_be_closed_or_unknown(model, message, monkeypatch):
+    monkeypatch.setattr(deploy, "ROOT", ROOT / "ops")
+    monkeypatch.setattr(
+        deploy.time, "sleep", lambda seconds: pytest.fail("must not wait on this error")
+    )
+    deployment = deploy.Deployment(IMAGE, {})
+    deployment.sql = model
+    with pytest.raises(RuntimeError, match=message):
+        deployment.drain()
+    assert model.installs == 1
+
+
+def test_drain_retries_only_rolled_back_gate_installation(monkeypatch):
+    monkeypatch.setattr(deploy, "ROOT", ROOT / "ops")
+    monkeypatch.setattr(deploy.time, "sleep", lambda seconds: None)
+    attempts = iter(["fail", "ok"])
+    state = {"closed": False}
+
+    def sql(text):
+        if text == deploy.EXECUTING_SQL:
+            return "0"
+        if text == deploy.GATE_SQL:
+            return "2" if state["closed"] else "0"
+        if next(attempts) == "fail":
+            # 재검사 실패·lock timeout은 트랜잭션 rollback이라 gate가 열린 채다.
+            raise RuntimeError("Deployment command failed; sensitive output suppressed.")
+        state["closed"] = True
+        return ""
+
+    deployment = deploy.Deployment(IMAGE, {})
+    deployment.sql = sql
+    deployment.drain()
+    assert state["closed"]
+
+
+def test_changed_gate_sql_fails_before_waiting_or_installing(tmp_path, monkeypatch):
+    (tmp_path / "airflow_runtime").mkdir()
+    (tmp_path / "airflow_runtime/close_admission.sql").write_text("BEGIN; COMMIT;")
+    monkeypatch.setattr(deploy, "ROOT", tmp_path)
+    calls = []
+    deployment = deploy.Deployment(IMAGE, {})
+    deployment.sql = lambda text: calls.append(text) or "1"
+    with pytest.raises(RuntimeError, match="Reviewed admission SQL changed"):
+        deployment.drain()
+    assert calls == []
 
 
 def test_only_this_module_fixed_runtime_errors_are_shown():
@@ -897,9 +976,9 @@ def test_real_airflow_321_gate_migration_and_due_crash_regression(
 
 DRAIN_FIXTURE_DAG = """
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from airflow.sdk import dag, task
+from airflow.sdk import dag, get_current_context, task
 
 
 @dag(
@@ -907,7 +986,7 @@ from airflow.sdk import dag, task
     schedule=None,
     start_date=datetime(2026, 1, 1),
     catchup=False,
-    max_active_tasks=2,
+    max_active_tasks=3,
 )
 def mate_drain_fixture():
     @task
@@ -923,7 +1002,21 @@ def mate_drain_fixture():
     def done(values):
         assert sorted(values) == list(range(16))
 
+    # 운영 센서처럼 reschedule 방식으로 기다린다. 멈출 때 up_for_reschedule로 남는다.
+    @task.sensor(mode="reschedule", poke_interval=5, timeout=600)
+    def wait_for_minute():
+        started = get_current_context()["dag_run"].start_date
+        return (datetime.now(started.tzinfo) - started).total_seconds() > 60
+
+    # 첫 시도만 실패하고 재시도를 기다린다. 멈출 때 up_for_retry로 남는다.
+    @task(retries=1, retry_delay=timedelta(seconds=30))
+    def flaky_once():
+        if get_current_context()["ti"].try_number == 1:
+            raise RuntimeError("fixture first attempt")
+
     done(work.expand(item=items()))
+    wait_for_minute()
+    flaky_once()
 
 
 mate_drain_fixture()
@@ -1074,6 +1167,12 @@ def test_real_airflow_321_frozen_run_survives_drained_restart_and_resumes(
         assert value("SELECT state FROM public.dag_run;") == "running"
         frozen = int(value(work_done))
         assert 3 <= frozen < 16
+        resting = value(
+            "SELECT string_agg(task_id || '=' || state, ',' ORDER BY task_id) FROM "
+            "public.task_instance WHERE task_id IN ('wait_for_minute','flaky_once');"
+        )
+        # 센서 대기·재시도 대기로 멈춘 task도 서비스 교체를 거쳐 이어지는지 본다.
+        assert resting == "flaky_once=up_for_retry,wait_for_minute=up_for_reschedule", resting
         assert value(deploy.BUSY_SQL) != "0"  # 예전 기준이었다면 영원히 배포할 수 없던 상태다.
 
         for name in first:
@@ -1100,8 +1199,22 @@ def test_real_airflow_321_frozen_run_survives_drained_restart_and_resumes(
         deployment.set_paused(["mate_drain_fixture"], False)
         wait_for("SELECT state FROM public.dag_run;", "success", 240)
         assert value(work_done) == "16"
-        # 실행 중 task를 끊지 않았으므로 어떤 task도 다시 실행되지 않았다.
-        assert value("SELECT max(try_number) FROM public.task_instance;") == "1"
+        # 실행 중 task를 끊지 않았으므로 의도한 재시도 외에는 어떤 task도 다시 실행되지 않았다.
+        assert (
+            value("SELECT max(try_number) FROM public.task_instance WHERE task_id <> 'flaky_once';")
+            == "1"
+        )
+        assert (
+            value(
+                "SELECT state || ':' || try_number FROM public.task_instance "
+                "WHERE task_id='flaky_once';"
+            )
+            == "success:2"
+        )
+        assert (
+            value("SELECT state FROM public.task_instance WHERE task_id='wait_for_minute';")
+            == "success"
+        )
     finally:
         for name in started:
             subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=20)
