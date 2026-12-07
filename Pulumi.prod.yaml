@@ -36,11 +36,15 @@ config:
     mate.auth.http.frontend-origin: https://mate-bid.com
     mate.auth.http.allowed-frontend-origins: https://mate-bid.com
     mate.auth.google.redirect-uri: https://api.mate-bid.com/api/v1/auth/oauth/google/callback
+    mate.auth.naver.enabled: "true"
+    mate.auth.naver.client-id: BzR0AcbAFZk4HlvgjH9Q
+    mate.auth.naver.redirect-uri: https://api.mate-bid.com/api/v1/auth/oauth/naver/callback
     mate.auth.google.client-id: 1078552875836-j6kb53e48sfotqlqqvi72q9utd1ru2ah.apps.googleusercontent.com
     mate.company-document.ocr.base-url: http://10.60.0.2:8100
   backend:mate.api.airflow.password:
     secure: AAABAEV4pSNzcPiMh9IoRtgBuIJapr55Wm7vikUBfxod2BymFBety8EL1Axw9sMU98eQw8tj7QQ/LeXjCiDXXg9Rqq4Hs1jUfGsphPv5g0OXmw+xHaFSQ6CGUZaETweH
   backend:secretParameterVersions:
+    mate.auth.naver.client-secret: 1
     mate.api.airflow.password: 1
     mate.jwt.current-key.base64-key: 1
     mate.auth.oauth-security.encryption-key: 1

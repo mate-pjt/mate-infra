@@ -23,7 +23,11 @@ config:
     spring.mail.port: '1025'
     mate.company-document.ocr.base-url: http://10.60.0.2:8100
     mate.auth.google.redirect-uri: https://api-test.mate-bid.com/api/v1/auth/oauth/google/callback
+    mate.auth.naver.enabled: "true"
+    mate.auth.naver.client-id: BzR0AcbAFZk4HlvgjH9Q
+    mate.auth.naver.redirect-uri: https://api-test.mate-bid.com/api/v1/auth/oauth/naver/callback
   backend:secretParameterVersions:
+    mate.auth.naver.client-secret: 1
     mate.auth.google.client-secret: 1
     spring.datasource.password: 1
     mate.notification-email.verification-key: 1
