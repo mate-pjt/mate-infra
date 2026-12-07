@@ -23,7 +23,11 @@ config:
     spring.mail.port: '1025'
     mate.company-document.ocr.base-url: http://10.60.0.2:8100
     mate.auth.google.redirect-uri: https://api-test.mate-bid.com/api/v1/auth/oauth/google/callback
+    mate.auth.naver.enabled: "true"
+    mate.auth.naver.client-id: BzR0AcbAFZk4HlvgjH9Q
+    mate.auth.naver.redirect-uri: https://api-test.mate-bid.com/api/v1/auth/oauth/naver/callback
   backend:secretParameterVersions:
+    mate.auth.naver.client-secret: 1
     mate.auth.google.client-secret: 1
     spring.datasource.password: 1
     mate.notification-email.verification-key: 1
@@ -54,3 +58,5 @@ config:
     secure: AAABABUfSELS6hFQTDqIvDu/bCPlbWgg6JbiiO6MTgK0lgjS/uCfhbpB4cwmxtj42OPwESYtXYufXedHHYlkn133zGm6M3fsB2wJBFV9l6sUJG64UgYpyR8ZQxonylb/sNydLg58tgS2hBu3Nrw+ohfTPd2fkZZa
   backend:mate.api.nara-market.service-key:
     secure: AAABAIjXTLfFagv8jKdWicSkiLfI8wiKucXnEUG1xXaFUbtebiHwq9IUDXBE6722qepyzwneyJ0DaoschAO0r/HXzDQCFYDk26TNpDJkdtbM3GaqnQ+hRVAgdZk5fPIXitZO9od2s7bT1qqjieofA3i1umTmYTJZ
+  backend:mate.auth.naver.client-secret:
+    secure: AAABAITJhU4vTOFAPl3ahcM2i9XLd7kmahbjvv218D3ixTJrfPLO36hN
