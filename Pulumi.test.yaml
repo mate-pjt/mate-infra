@@ -58,3 +58,5 @@ config:
     secure: AAABABUfSELS6hFQTDqIvDu/bCPlbWgg6JbiiO6MTgK0lgjS/uCfhbpB4cwmxtj42OPwESYtXYufXedHHYlkn133zGm6M3fsB2wJBFV9l6sUJG64UgYpyR8ZQxonylb/sNydLg58tgS2hBu3Nrw+ohfTPd2fkZZa
   backend:mate.api.nara-market.service-key:
     secure: AAABAIjXTLfFagv8jKdWicSkiLfI8wiKucXnEUG1xXaFUbtebiHwq9IUDXBE6722qepyzwneyJ0DaoschAO0r/HXzDQCFYDk26TNpDJkdtbM3GaqnQ+hRVAgdZk5fPIXitZO9od2s7bT1qqjieofA3i1umTmYTJZ
+  backend:mate.auth.naver.client-secret:
+    secure: AAABAITJhU4vTOFAPl3ahcM2i9XLd7kmahbjvv218D3ixTJrfPLO36hN

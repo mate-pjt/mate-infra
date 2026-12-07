@@ -78,3 +78,5 @@ config:
     secure: AAABAMlB7W+YDl5VPEhjcJxd8b6QmISarxbhYWI2gvh3ks9mVdWD5opzVc/QOd9R8CyZtj66TU0hJel0BGT9uA9/b950Q+V2QWLGbA==
   backend:mate.internal-api.ingestion-token:
     secure: AAABAFmyHWBNqpx5agYe56C+1FJVtvK66XJclksXWIYMBGc4m47yjwMn6d/DQNiFHygGk2dD5zrHmllDzkhikyOjap8QCQYeyV2nUw==
+  backend:mate.auth.naver.client-secret:
+    secure: AAABAHCXjOWVAQV47sEz+bD/RCvERp2WoJMadHGth3A5gK+UjU8kPu5L
