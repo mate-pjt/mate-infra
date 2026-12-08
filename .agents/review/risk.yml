@@ -1,0 +1,15 @@
+# mate-infra 위험도 규칙(초안). agent-tools 기본 규칙에 더한다. 기본 High 규칙은 끌 수 없다.
+# 근거: 기본 규칙 repos 항목이 이미 `infra: ["**"]`, `prod_deploy_bases: [main]`이다(모든 PR High).
+#       여기서는 같은 값을 저장소 쪽에도 적어, 기본 규칙에서 repos 항목이 빠져도 유지되게 한다.
+#       auth 경로는 AGENTS.md "승인"의 비밀정보·권한·보안 설정 목록(IAM, 보안 그룹, Roles Anywhere, Cloudflare Access)에서 뽑았다.
+version: 1
+
+# ---- High (사람이 merge)
+auth: ["mate_infra/components/identity.py", "mate_infra/config/identity.py", "mate_infra/components/vpn.py",
+       "mate_infra/components/edge.py", "ops/database/*-roles.sql"]
+infra: ["**"]
+prod_deploy_bases: [main]
+
+# ---- Medium (자동 merge, 이유 표시) — 모든 PR이 High라 표시용
+product: ["__main__.py", "mate_infra/**", "ops/**"]
+test: ["tests/**"]
