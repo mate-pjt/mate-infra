@@ -49,11 +49,11 @@ def test_spawn_only_scheduler():
 
 
 def test_scheduler_limits_parallelism_and_purchase_item_timeout():
-    # scheduler 컨테이너 한도(3g) 안에 실행기 worker와 실행 중 task가 들어가도록 동시 실행을 12로 묶는다.
+    # scheduler 컨테이너 한도(3g) 안에 실행기 worker와 실행 중 task가 들어가도록 동시 실행을 10으로 묶는다.
     # 구매대상물품 나라장터 API가 업무 시작 시간대에 10초를 넘겨 30초까지 기다린다.
     services = compose()["services"]
     scheduler = services["scheduler"]["environment"]
-    assert scheduler["AIRFLOW__CORE__PARALLELISM"] == "12"
+    assert scheduler["AIRFLOW__CORE__PARALLELISM"] == "10"
     assert scheduler["NARA_PURCHASE_ITEM_TIMEOUT_SECONDS"] == "30"
     assert services["scheduler"]["mem_limit"] == "3g"
     for name in ("api", "processor", "admin"):

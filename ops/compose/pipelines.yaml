@@ -78,8 +78,8 @@ services:
     environment:
       <<: *airflow-environment
       MATE_AIRFLOW_LOCAL_EXECUTOR_START_METHOD: spawn
-      # 실행기 worker 수(기본 32)를 줄여 3g 한도 안에서 OOM 재시작을 막는다.
-      AIRFLOW__CORE__PARALLELISM: "12"
+      # 실행기 worker 수(기본 32)를 줄여 3g 한도 안에서 OOM 재시작을 막는다. 최근 2주 동시 실행은 95% 넘는 시간 동안 10개 이하였다.
+      AIRFLOW__CORE__PARALLELISM: "10"
       # 나라장터 구매대상물품 API가 업무 시작 시간대에 10초를 자주 넘는다.
       NARA_PURCHASE_ITEM_TIMEOUT_SECONDS: "30"
     mem_limit: 3g
