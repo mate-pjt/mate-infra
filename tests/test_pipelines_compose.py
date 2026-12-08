@@ -46,3 +46,26 @@ def test_spawn_only_scheduler():
             "MATE_AIRFLOW_LOCAL_EXECUTOR_START_METHOD"
         )
         assert value == ("spawn" if name == "scheduler" else None)
+
+
+def test_scheduler_limits_parallelism_and_purchase_item_timeout():
+    # scheduler 컨테이너 한도(3g) 안에 실행기 worker와 실행 중 task가 들어가도록 동시 실행을 10으로 묶는다.
+    # 구매대상물품 나라장터 API가 업무 시작 시간대에 10초를 넘겨 30초까지 기다린다.
+    services = compose()["services"]
+    scheduler = services["scheduler"]["environment"]
+    assert scheduler["AIRFLOW__CORE__PARALLELISM"] == "10"
+    assert scheduler["NARA_PURCHASE_ITEM_TIMEOUT_SECONDS"] == "30"
+    assert services["scheduler"]["mem_limit"] == "3g"
+    for name in ("api", "processor", "admin"):
+        environment = services[name]["environment"]
+        assert "AIRFLOW__CORE__PARALLELISM" not in environment
+        assert "NARA_PURCHASE_ITEM_TIMEOUT_SECONDS" not in environment
+
+
+def test_tmpfs_mounts_keep_their_options_together():
+    # YAML flow 목록([a,b])은 쉼표마다 항목을 나눠 마운트 옵션이 따로 떨어진다.
+    for name in ("api", "scheduler", "processor", "admin"):
+        assert compose()["services"][name]["tmpfs"] == [
+            "/tmp:rw,nosuid,size=512m,mode=1777",
+            "/opt/airflow:rw,nosuid,size=64m,uid=50000,gid=0",
+        ]
