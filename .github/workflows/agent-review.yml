@@ -4,6 +4,7 @@
 # - PR 생애주기는 pull_request가 아니라 pull_request_target: base 브랜치의 이 파일이 쓰여 PR이 자기 리뷰 job을 못 바꾼다(4.3).
 # - pull_request_review·pull_request_review_comment는 넣지 않는다: _target 형태가 없어 PR 쪽(fork 포함) workflow 파일로 돌므로
 #   공개 저장소에서 self-hosted runner를 fork에 내줄 수 있다. 리뷰 댓글은 타이머(또는 sweep)가 맡는다.
+# - 라벨 이벤트는 hold만 받는다: 상태 라벨(⏳⛔🧑✅)은 사람 계정 형태의 봇이 바꿔 Bot 조건에 안 걸리고, 매번 job을 띄운다.
 # - PR 코드를 checkout하지 않는다. runner에 설치된 agent-tools(~/agent-tools)만 실행한다. GITHUB_TOKEN 권한도 없앤다.
 # - workflow_run.workflows는 그 저장소 CI workflow 이름으로 바꾼다.
 # - 미확인(계획 16장): workflow_run의 sender는 CI를 띄운 사람이다. 봇 조건에 걸려 건너뛰는 경우가 있는지 W 단계에서 본다.
@@ -24,6 +25,7 @@ jobs:
     if: >-
       github.event.sender.type != 'Bot' &&
       (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled' || github.event.label.name == 'hold') &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository) &&
       (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
       (!github.event.comment || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
