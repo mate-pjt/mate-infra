@@ -1,0 +1,35 @@
+# agent-review 호출 workflow 틀(agent-tools templates/agent-review.yml). 저장소 .github/workflows/agent-review.yml로 넣는다.
+# - 넣기·push는 사용자 Mac에서 한다(봇은 workflow 파일을 push하지 못한다, 계획 W1~W7).
+# - mate-backend는 dev와 main 둘 다에 넣는다. issue_comment·workflow_run은 기본 브랜치(main)의 파일로만 돈다.
+# - PR 생애주기는 pull_request가 아니라 pull_request_target: base 브랜치의 이 파일이 쓰여 PR이 자기 리뷰 job을 못 바꾼다(4.3).
+# - PR 코드를 checkout하지 않는다. runner에 설치된 agent-tools(~/agent-tools)만 실행한다. GITHUB_TOKEN 권한도 없앤다.
+# - workflow_run.workflows는 그 저장소 CI workflow 이름으로 바꾼다.
+# - 미확인(계획 16장): workflow_run의 sender는 CI를 띄운 사람이다. 봇 조건에 걸려 건너뛰는 경우가 있는지 W 단계에서 본다.
+# - 같은 조건을 handle이 payload로 다시 보고, 보낸 사람 쓰기 권한과 PR 신뢰(trusted_pr)도 확인한다(두 겹).
+name: agent-review
+on:
+  pull_request_target: {types: [opened, synchronize, reopened, ready_for_review, closed]}
+  pull_request_review: {types: [submitted]}
+  pull_request_review_comment: {types: [created, edited]}
+  issue_comment: {types: [created, edited]}
+  workflow_run: {workflows: ["Infra checks"], types: [completed]}
+  workflow_dispatch: {inputs: {pr: {description: PR 번호, required: true}}}
+permissions: {}
+concurrency:
+  group: agent-review-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || inputs.pr || github.run_id }}
+  cancel-in-progress: false
+jobs:
+  handle:
+    if: >-
+      github.event.sender.type != 'Bot' &&
+      (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository) &&
+      (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
+      (!github.event.comment || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) &&
+      (!github.event.review || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association))
+    runs-on: [self-hosted, mate-review]
+    timeout-minutes: 60
+    steps:
+      - name: agent-review handle (설치본 실행, PR 코드 checkout 없음)
+        shell: bash
+        run: ~/agent-tools/bin/agent-review handle --repo "$GITHUB_REPOSITORY" --event "$GITHUB_EVENT_NAME" --payload "$GITHUB_EVENT_PATH"
