@@ -47,7 +47,3 @@
 - `pulumi up`·VM 실행 결과가 PR에 없는 것(증거를 위해서도 실행하지 않는 것이 규칙이다).
 - `.github/workflows/` 변경을 PR 본문의 사용자 후속 작업으로 남긴 것(mate-dev push 계정은 workflow를 바꿀 수 없다).
 - CI가 강제하는 것: ruff check·format, pytest(mock), `guard commit`.
-
-## 렌즈
-
-2차 상세 점검: `lenses/iam-blast-radius.md`.
