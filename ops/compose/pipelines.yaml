@@ -82,6 +82,8 @@ services:
       AIRFLOW__CORE__PARALLELISM: "10"
       # 나라장터 구매대상물품 API가 업무 시작 시간대에 10초를 자주 넘는다.
       NARA_PURCHASE_ITEM_TIMEOUT_SECONDS: "30"
+      # Backend 완료 보고(면허제한·참가지역·구매품목)가 10초에 가까워져 가끔 넘는다(P5). 하루 창 과거 수집에서 자주 넘는다.
+      MATE_BACKEND_HTTP_TIMEOUT_SECONDS: "30"
     mem_limit: 3g
     cpus: "2"
   processor:

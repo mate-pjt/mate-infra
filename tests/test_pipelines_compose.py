@@ -55,11 +55,13 @@ def test_scheduler_limits_parallelism_and_purchase_item_timeout():
     scheduler = services["scheduler"]["environment"]
     assert scheduler["AIRFLOW__CORE__PARALLELISM"] == "10"
     assert scheduler["NARA_PURCHASE_ITEM_TIMEOUT_SECONDS"] == "30"
+    assert scheduler["MATE_BACKEND_HTTP_TIMEOUT_SECONDS"] == "30"
     assert services["scheduler"]["mem_limit"] == "3g"
     for name in ("api", "processor", "admin"):
         environment = services[name]["environment"]
         assert "AIRFLOW__CORE__PARALLELISM" not in environment
         assert "NARA_PURCHASE_ITEM_TIMEOUT_SECONDS" not in environment
+        assert "MATE_BACKEND_HTTP_TIMEOUT_SECONDS" not in environment
 
 
 def test_tmpfs_mounts_keep_their_options_together():
