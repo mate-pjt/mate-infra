@@ -6,7 +6,6 @@
 - 규칙 파일: AGENTS.md "승인"(실제 리소스 변경·VM 배포는 사용자 승인), "변경 증거"(pulumi preview --diff), "프로젝트 규칙"(Python 3.10, 비밀값, protect, aliases),
   "반복 실수" 표의 "리소스 교체·삭제 위험, 비밀값 노출 — 없음(판단 필요) — preview 검토와 AI 리뷰" 행. 이 저장소에는 .agents/rules/가 없다.
 - 위험도: 모든 파일이 인프라(기본 규칙 repos 항목 `infra: ["**"]`), main = 운영 배포. 모든 PR이 High(사람 merge)다.
-- 자세한 표: agent-briefs/2026-12-01-jisung-api/plans/review-drafts/findings-mate-infra.md
 -->
 # mate-infra 리뷰 기준
 
