@@ -8,7 +8,7 @@ version: 1
 # RDS 보안 그룹(components/database.py), Cloudflare Access 허용 이메일·OTP(config/edge.py), sudoers를 만드는 runner 준비 스크립트도 auth다(#24 G2).
 auth: ["mate_infra/components/identity.py", "mate_infra/config/identity.py", "mate_infra/components/vpn.py",
        "mate_infra/components/edge.py", "ops/database/*-roles.sql",
-       "mate_infra/components/database.py", "mate_infra/config/edge.py", "ops/prepare_*_runner.py"]
+       "mate_infra/components/database.py", "mate_infra/config/edge.py", "ops/prepare_*.py"]
 infra: ["**"]
 prod_deploy_bases: [main]
 
