@@ -27,7 +27,7 @@
 
 ## 3. 배포 스크립트(`ops/`)
 
-- VM에서 Python 3.10으로 돈다. 3.11 이후 문법을 쓰지 않는가(ruff `per-file-target-version`).
+- VM에서 Python 3.10으로 돈다. 3.11 이후 문법은 ruff(`per-file-target-version` py310)가 잡으니, CI가 놓치는 3.11 이후 표준 라이브러리·런타임 동작(`datetime.UTC`, `fromisoformat('...Z')`, `tomllib` 등)을 쓰지 않는지 본다. CI pytest는 Python 3.14로 돌아 이런 차이를 못 잡는다.
 - 기다리기·재시도 루프는 다시 시도해서 풀리는 오류만 재시도하고, 상태가 이미 바뀐 뒤의 실패(gate를 닫은 뒤 검증 실패 등)는 즉시 멈추고 원래 상태로 되돌리는가(#19 G1·G2).
 - 실패 메시지가 실제 원인을 보여 주는가. 시간 초과 문구로 다른 오류를 덮지 않는가(#19 G2).
 - 중간에 실패하면 서비스가 어떤 상태로 남는가(admission gate, 컨테이너, 잠금). 다시 실행해도 안전한가.
@@ -46,4 +46,5 @@
 
 - `pulumi up`·VM 실행 결과가 PR에 없는 것(증거를 위해서도 실행하지 않는 것이 규칙이다).
 - `.github/workflows/` 변경을 PR 본문의 사용자 후속 작업으로 남긴 것(mate-dev push 계정은 workflow를 바꿀 수 없다).
-- CI가 강제하는 것: ruff check·format, pytest(mock), `guard commit`.
+- CI가 강제하는 것: ruff check·format, pytest(mock).
+  `guard commit`(PR 크기·key·증거)은 CI가 아니라 작성자가 커밋 전에 돌리는 로컬 검사다. 크기·key·증거 누락은 리뷰어가 직접 본다.

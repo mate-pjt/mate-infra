@@ -5,10 +5,11 @@ name: 권한·영향 범위
 version: 1
 category: security
 triggers:
-  paths: ["__main__.py", "mate_infra/**", "ops/database/**", "ops/haproxy/**", "ops/compose/**", "ops/deploy*.py"]
-  added_lines: ["aws\.iam\.", "Policy", '"Action"', '"Resource"', '"\*"', "0\.0\.0\.0/0", "ingress", "egress",
+  paths: ["__main__.py", "mate_infra/**", "ops/database/**", "ops/haproxy/**", "ops/compose/**", "ops/deploy*.py",
+          "ops/backend_maintenance.py", "ops/backend_test_cutover.py", "ops/airflow_runtime/**", "ops/prepare_*.py"]
+  added_lines: ['aws\.iam\.', "Policy", '"Action"', '"Resource"', '"\*"', '0\.0\.0\.0/0', "ingress", "egress",
                 "protect=", "aliases=", "parent=", "delete_before_replace", "retain_on_delete", "GRANT ", "ROLE ",
-                "except RuntimeError", "except Exception", "while ", "time\.sleep"]
+                "except RuntimeError", "except Exception", "while ", 'time\.sleep']
 ---
 ## 고르는 기준
 
