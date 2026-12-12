@@ -15,6 +15,7 @@ import argparse
 import importlib.util
 import json
 import secrets
+import signal
 import subprocess
 import tempfile
 from pathlib import Path
@@ -132,8 +133,9 @@ VERIFY_SQL = f"""SELECT current_user = '{READONLY_ROLE}'
 def put_parameter(profile, password):
     """비밀번호를 명령 인자 대신 권한 600 임시 파일로 넘겨 SSM SecureString에 덮어쓴다.
 
-    Mac의 AWS CLI는 file:///dev/stdin 입력을 읽지 못해(Invalid JSON) 임시 파일을 쓴다.
-    NamedTemporaryFile은 처음부터 소유자만 읽을 수 있게 만들고, 끝나면 지운다.
+    Mac의 AWS CLI는 file:///dev/stdin이나 file:///dev/fd/N 입력을 읽지 못해(Invalid JSON) 임시 파일을 쓴다.
+    NamedTemporaryFile은 처음부터 소유자만 읽을 수 있게 만들고, 끝나면 지운다. SIGTERM·SIGHUP도 예외로 바꿔
+    파일을 지운 뒤 끝낸다(SIGKILL은 막을 수 없지만, 그 파일을 읽을 수 있는 같은 사용자는 SSM 값도 읽을 수 있다).
     """
     body = json.dumps(
         {
@@ -144,6 +146,20 @@ def put_parameter(profile, password):
             "Description": "운영 DB 분석용 읽기 전용 계정 비밀번호 (ops/database/readonly-prod.py)",
         }
     )
+
+    def stop(signum, frame):
+        raise SystemExit(f"신호 {signum}를 받아 중단했습니다. SSM 저장 임시 파일은 지웠습니다.")
+
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        _put_parameter_file(profile, body)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _put_parameter_file(profile, body):
+    """요청 JSON을 권한 600 임시 파일에 써서 aws ssm put-parameter에 넘긴다."""
     with tempfile.NamedTemporaryFile("w", suffix=".json") as request:
         request.write(body)
         request.flush()

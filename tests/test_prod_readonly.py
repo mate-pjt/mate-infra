@@ -1,6 +1,8 @@
 """운영 DB 읽기 전용 계정 도구가 권한을 좁게 주고 비밀번호를 인자·출력에 넣지 않는지 합성 값으로 검사한다."""
 
 import importlib.util
+import os
+import signal
 import subprocess
 from pathlib import Path
 
@@ -106,7 +108,9 @@ def test_put_parameter_sends_password_via_private_temp_file_only(monkeypatch, re
 
     def run(command, **kwargs):
         # Mac AWS CLI는 file:///dev/stdin을 읽지 못하므로 임시 파일 경로를 넘긴다.
-        path = Path(command[command.index("--cli-input-json") + 1].removeprefix("file://"))
+        argument = command[command.index("--cli-input-json") + 1]
+        assert argument.startswith("file://")
+        path = Path(argument[len("file://") :])
         seen.update(path=path, mode=path.stat().st_mode & 0o777, body=path.read_text())
         seen.update(command=command, kwargs=kwargs)
         return subprocess.CompletedProcess(command, returncode, "", "synthetic-error")
@@ -123,6 +127,25 @@ def test_put_parameter_sends_password_via_private_temp_file_only(monkeypatch, re
     assert SECRET in seen["body"] and "SecureString" in seen["body"]
     # 끝나면 임시 파일을 지운다.
     assert not seen["path"].exists()
+
+
+def test_put_parameter_removes_temp_file_on_sigterm(monkeypatch):
+    """AWS CLI 응답을 기다리다 SIGTERM을 받아도 비밀번호가 든 임시 파일을 지우고, 신호 처리기를 되돌린다."""
+    seen = {}
+    before = signal.getsignal(signal.SIGTERM)
+
+    def run(command, **kwargs):
+        argument = command[command.index("--cli-input-json") + 1]
+        seen["path"] = Path(argument[len("file://") :])
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("SIGTERM이 예외로 바뀌어야 한다")
+
+    monkeypatch.setattr(readonly.subprocess, "run", run)
+    with pytest.raises(SystemExit) as error:
+        readonly.put_parameter("mate-admin", SECRET)
+    assert SECRET not in str(error.value)
+    assert not seen["path"].exists()
+    assert signal.getsignal(signal.SIGTERM) is before
 
 
 def test_share_with_mate_dev_writes_private_file_via_stdin(monkeypatch):
