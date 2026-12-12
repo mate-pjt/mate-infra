@@ -35,6 +35,8 @@ def test_grant_sql_grants_all_tables_except_login_secrets():
         assert f"'{secret}'" in sql
     # 이름 비교는 정확히 일치로 한다(LIKE는 밑줄을 임의 한 글자로 본다).
     assert " LIKE " not in sql
+    # 뷰는 비밀 표를 감쌀 수 있어 일반·파티션 표만 준다.
+    assert "c.relkind IN ('r', 'p')" in sql and "'v'" not in sql
 
 
 def test_role_sql_sets_read_only_defaults_and_uses_verifier_only():
@@ -43,13 +45,27 @@ def test_role_sql_sets_read_only_defaults_and_uses_verifier_only():
     assert SECRET not in sql and verifier in sql
     assert "SET default_transaction_read_only = on" in sql
     assert "SET statement_timeout = '60s'" in sql
-    assert "NOSUPERUSER NOCREATEDB NOCREATEROLE" in sql
-    # 이미 있는 계정도 권한 제한을 다시 걸고, 비밀번호를 바꾸면 기존 연결을 끊는다.
-    assert (
-        "ALTER ROLE mate_prod_readonly LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
-        in sql
+    assert "CREATE ROLE mate_prod_readonly LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE" in sql
+    # RDS 관리자는 슈퍼유저가 아니라 ALTER ROLE에 SUPERUSER·REPLICATION·BYPASSRLS를 적으면 거절된다.
+    alter = next(
+        line for line in sql.splitlines() if line.startswith("ALTER ROLE") and "PASSWORD" in line
     )
-    assert "pg_terminate_backend(pid)" in sql
+    assert alter.startswith("ALTER ROLE mate_prod_readonly LOGIN NOCREATEDB NOCREATEROLE PASSWORD")
+    assert not any(attr in alter for attr in ("SUPERUSER", "REPLICATION", "BYPASSRLS"))
+    # 이미 있는 계정의 예상 밖 권한은 비밀번호를 바꾸기 전에 멈춘다.
+    precheck = sql.index("RAISE EXCEPTION")
+    assert precheck < sql.index(alter)
+    for check in (
+        "rolsuper",
+        "rolbypassrls",
+        "pg_auth_members",
+        "has_database_privilege",
+        "has_schema_privilege",
+    ):
+        assert check in sql[:precheck]
+    # 비밀번호를 바꾸면 기존 연결을 끊고, 끝나지 않은 연결 수를 마지막에 돌려준다.
+    assert sql.rstrip().endswith("WHERE usename = 'mate_prod_readonly';")
+    assert "FILTER (WHERE NOT pg_terminate_backend(pid, 5000))" in sql
 
 
 def test_verify_sql_rejects_secret_table_and_write():
@@ -61,6 +77,8 @@ def test_verify_sql_rejects_secret_table_and_write():
     assert "NOT has_table_privilege('public.bid_notices', 'INSERT')" in readonly.VERIFY_SQL
     assert "privilege_type <> 'SELECT'" in readonly.VERIFY_SQL
     assert "pg_auth_members" in readonly.VERIFY_SQL and "rolsuper" in readonly.VERIFY_SQL
+    assert "NOT has_database_privilege(current_database(), 'CREATE')" in readonly.VERIFY_SQL
+    assert "NOT has_schema_privilege('public', 'CREATE')" in readonly.VERIFY_SQL
 
 
 def capture(monkeypatch, module, returncode=0):
@@ -93,8 +111,9 @@ def test_share_with_mate_dev_writes_private_file_via_stdin(monkeypatch):
     readonly.share_with_mate_dev("db.example.internal", SECRET)
     command, kwargs = calls[0]
     assert command[:2] == ["ssh", "mate-dev"] and "umask 077" in command[2]
-    # 기존 파일을 덮어써도 권한이 600이 되게 한다.
-    assert command[2].endswith("&& chmod 600 ~/.config/mate/prod-readonly.env")
+    # 처음부터 600인 임시 파일(mktemp)에 쓴 뒤 바꿔 끼워, 기존 파일 권한이 넓어도 새 값이 보이지 않게 한다.
+    assert "tmp=$(mktemp ~/.config/mate/" in command[2]
+    assert command[2].endswith('&& cat > "$tmp" && mv -f "$tmp" ~/.config/mate/prod-readonly.env')
     assert SECRET not in " ".join(command)
     assert kwargs["input"] == f"host=db.example.internal\npassword={SECRET}\n"
 
@@ -140,3 +159,31 @@ def test_mac_route_keeps_password_out_of_arguments(monkeypatch, tmp_path):
     env = kwargs["env"]
     assert env["PGPASSWORD"] == SECRET and env["PGUSER"] == "mate_prod_readonly"
     assert env["PGSSLMODE"] == "verify-full" and "PGSERVICE" not in env
+
+
+def test_failure_after_password_change_says_how_to_recover(monkeypatch, tmp_path):
+    """비밀번호를 바꾼 뒤 실패하면 이전 접속 정보가 무효라는 것과 다시 실행하라는 안내를 준다."""
+    ca = tmp_path / "ca.pem"
+    ca.write_text("synthetic")
+    answers = {
+        "sts": {"Account": "777171525176"},
+        "rds": {
+            "DBInstances": [
+                {
+                    "DBInstanceStatus": "available",
+                    "DBName": "mate_prod",
+                    "Endpoint": {"Address": "db.example.internal"},
+                    "MasterUserSecret": {"SecretArn": "arn:synthetic"},
+                }
+            ]
+        },
+        "secretsmanager": {"SecretString": '{"password": "synthetic-master"}'},
+        "ssm": {"Parameter": {"Value": "synthetic-app"}},
+    }
+    monkeypatch.setattr(readonly.bootstrap, "aws", lambda profile, *args: answers[args[0]])
+    monkeypatch.setattr(readonly.bootstrap, "psql", lambda host, ca, user, password, sql: "1")
+    monkeypatch.setattr("sys.argv", ["readonly-prod.py", "--ca-bundle", str(ca), "--apply"])
+    with pytest.raises(RuntimeError) as error:
+        readonly.main()
+    message = str(error.value)
+    assert "기존 연결을 끊지 못했습니다" in message and "같은 명령을 다시 실행" in message

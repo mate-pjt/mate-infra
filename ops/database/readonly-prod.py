@@ -8,7 +8,7 @@ SELECT 권한을 새로 맞춘다(새 수집 표가 생겼을 때도 다시 실�
 - 계정 기본값으로 읽기 전용 트랜잭션과 60초 statement_timeout을 건다. SELECT 외 권한이 없어 쓰기는 DB가 거절한다.
 - 비밀번호는 새로 만들어 SSM SecureString(READONLY_PARAMETER)에만 저장하고 출력하지 않는다.
 - --share-with-mate-dev를 주면 같은 비밀번호를 mate-dev의 ~/.config/mate/prod-readonly.env(권한 600)에 넣어
-  mate-dev의 Claude 세션도 ops/bin/mate-prod-sql로 조회할 수 있게 한다(2026-12-12 사용자 결정).
+  mate-dev의 Claude 세션도 ops/database/prod-sql.py로 조회할 수 있게 한다(2026-12-12 사용자 결정).
 """
 
 import argparse
@@ -21,7 +21,7 @@ from pathlib import Path
 READONLY_ROLE = "mate_prod_readonly"
 READONLY_PARAMETER = "/mate/prod/readonly/password"
 APP_PASSWORD_PARAMETER = "/mate/prod/backend/spring.datasource.password"
-# 공고·나라장터 수집·업종·지역 같은 공개 조달 데이터만 읽게 한다.
+# 로그인 비밀이 든 표. 이 표들만 SELECT 권한에서 뺀다.
 SECRET_TABLES = (
     "account_login_sessions",  # refresh token digest
     "admin_account_credentials",  # 관리자 비밀번호 해시
@@ -42,25 +42,43 @@ _spec.loader.exec_module(bootstrap)
 
 
 def role_sql(verifier):
-    """관리자로 실행할 계정 생성·비밀번호·기본 설정 SQL."""
+    """관리자로 실행할 계정 생성·비밀번호·기본 설정 SQL. 마지막 출력은 끊지 못한 기존 연결 수다(0이어야 한다).
+
+    RDS 관리자는 슈퍼유저가 아니어서 SUPERUSER·REPLICATION·BYPASSRLS 속성을 ALTER ROLE에 적으면 거절된다.
+    그래서 새로 만들 때만 지정하고, 이미 있는 계정은 그 속성·다른 역할 소속·DB/스키마 CREATE 권한이
+    있으면 비밀번호를 바꾸기 전에 멈춘다.
+    """
     return f"""BEGIN;
 SET standard_conforming_strings=on;
 SELECT 'CREATE ROLE {READONLY_ROLE} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'
 WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{READONLY_ROLE}') \\gexec
-ALTER ROLE {READONLY_ROLE} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
-    PASSWORD '{verifier}';
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname = '{READONLY_ROLE}'
+             AND (r.rolsuper OR r.rolreplication OR r.rolbypassrls
+                  OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid)
+                  OR has_database_privilege(r.oid, current_database(), 'CREATE')
+                  OR has_schema_privilege(r.oid, 'public', 'CREATE'))) THEN
+    RAISE EXCEPTION '{READONLY_ROLE}에 예상 밖 권한이 있어 멈춘다';
+  END IF;
+END $$;
+ALTER ROLE {READONLY_ROLE} LOGIN NOCREATEDB NOCREATEROLE PASSWORD '{verifier}';
 ALTER ROLE {READONLY_ROLE} SET default_transaction_read_only = on;
 ALTER ROLE {READONLY_ROLE} SET statement_timeout = '60s';
 GRANT CONNECT ON DATABASE mate_prod TO {READONLY_ROLE};
 GRANT USAGE ON SCHEMA public TO {READONLY_ROLE};
 COMMIT;
--- 비밀번호를 바꿔도 이미 인증된 연결은 남으므로 기존 연결을 끊는다.
-SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = '{READONLY_ROLE}';
+-- 비밀번호를 바꿔도 이미 인증된 연결은 남으므로 기존 연결을 끊고, 5초 안에 끝나지 않은 연결 수를 센다.
+SELECT count(*) FILTER (WHERE NOT pg_terminate_backend(pid, 5000))
+FROM pg_stat_activity WHERE usename = '{READONLY_ROLE}';
 """
 
 
 def grant_sql():
-    """표 소유자(앱 계정)로 실행할 SELECT 권한 SQL. 로그인 비밀 표를 뺀 모든 표를 주고 나머지 권한은 거둔다."""
+    """표 소유자(앱 계정)로 실행할 SELECT 권한 SQL. 로그인 비밀 표를 뺀 모든 표를 주고 나머지 권한은 거둔다.
+
+    뷰는 이름만 보고는 비밀 표를 감싸는지 알 수 없어 주지 않는다(일반·파티션 표만).
+    """
     excluded = ", ".join(f"'{t}'" for t in SECRET_TABLES)
     return f"""BEGIN;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {READONLY_ROLE};
@@ -68,7 +86,7 @@ DO $$
 DECLARE t record; granted int := 0;
 BEGIN
   FOR t IN SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-           WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm')
+           WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
              AND pg_get_userbyid(c.relowner) = current_user
              AND c.relname <> ALL (ARRAY[{excluded}])
   LOOP
@@ -96,6 +114,8 @@ VERIFY_SQL = f"""SELECT current_user = '{READONLY_ROLE}'
                   WHERE r.rolname = current_user)
   AND (SELECT NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
        FROM pg_roles WHERE rolname = current_user)
+  AND NOT has_database_privilege(current_database(), 'CREATE')
+  AND NOT has_schema_privilege('public', 'CREATE')
   AND (SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid());
 """
 
@@ -141,7 +161,10 @@ def share_with_mate_dev(host, password):
         [
             "ssh",
             "mate-dev",
-            f"umask 077 && mkdir -p ~/.config/mate && cat > {MATE_DEV_ENV} && chmod 600 {MATE_DEV_ENV}",
+            # 처음부터 600인 임시 파일에 쓴 뒤 바꿔 끼워, 기존 파일 권한이 넓어도 새 값이 노출되지 않게 한다.
+            "umask 077 && mkdir -p ~/.config/mate"
+            " && tmp=$(mktemp ~/.config/mate/.prod-readonly.XXXXXX)"
+            f' && cat > "$tmp" && mv -f "$tmp" {MATE_DEV_ENV}',
         ],
         input=f"host={host}\npassword={password}\n",
         capture_output=True,
@@ -188,15 +211,23 @@ def main():
         args.profile, "ssm", "get-parameter", "--name", APP_PASSWORD_PARAMETER, "--with-decryption"
     )["Parameter"]["Value"]
     password = secrets.token_urlsafe(32)
-    bootstrap.psql(
+    remaining = bootstrap.psql(
         host, ca, "mate_admin", master["password"], role_sql(bootstrap.scram_verifier(password))
     )
-    granted = bootstrap.psql(host, ca, "mate_prod_app", app_password, grant_sql())
-    if bootstrap.psql(host, ca, READONLY_ROLE, password, VERIFY_SQL) != "t":
-        raise RuntimeError("읽기 전용 계정 검증 실패(읽기 전용·표 권한·TLS).")
-    put_parameter(args.profile, password)
-    if args.share_with_mate_dev:
-        share_with_mate_dev(host, password)
+    # 여기부터는 DB 비밀번호가 이미 바뀐 상태다. 실패하면 같은 명령을 다시 실행하면 새 비밀번호로 처음부터 다시 맞춘다.
+    try:
+        if remaining.splitlines()[-1] != "0":
+            raise RuntimeError("기존 연결을 끊지 못했습니다.")
+        granted = bootstrap.psql(host, ca, "mate_prod_app", app_password, grant_sql())
+        if bootstrap.psql(host, ca, READONLY_ROLE, password, VERIFY_SQL) != "t":
+            raise RuntimeError("읽기 전용 계정 검증 실패(읽기 전용·표 권한·TLS).")
+        put_parameter(args.profile, password)
+        if args.share_with_mate_dev:
+            share_with_mate_dev(host, password)
+    except RuntimeError as error:
+        raise RuntimeError(
+            f"{error} DB 비밀번호는 이미 바뀌어 이전 접속 정보는 쓸 수 없습니다. 원인을 고친 뒤 같은 명령을 다시 실행하세요."
+        ) from None
     print(
         f"PASS: {READONLY_ROLE} 준비. SELECT 가능한 표 {granted.splitlines()[-1]}개, 읽기 전용·TLS 확인."
         + (" mate-dev에도 접속 정보를 넣었습니다." if args.share_with_mate_dev else "")
