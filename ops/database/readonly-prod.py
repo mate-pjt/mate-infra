@@ -12,6 +12,7 @@ SELECT 권한을 새로 맞춘다(새 수집 표가 생겼을 때도 다시 실�
 """
 
 import argparse
+import fcntl
 import importlib.util
 import json
 import secrets
@@ -189,8 +190,27 @@ def _put_parameter_file(profile, body):
         raise RuntimeError("SSM 저장 실패. 인증과 권한을 확인하세요. 비밀 출력은 생략했습니다.")
 
 
+def hold_single_run_lock():
+    """이 스크립트가 한 번에 하나만 돌게 잠근다. 동시에 돌면 비밀번호를 서로 덮어쓰고 요청 파일 정리도 엉킨다.
+
+    돌려준 파일을 프로세스가 끝날 때까지 쥐고 있어야 잠금이 유지된다.
+    """
+    lock = open(Path(tempfile.gettempdir()) / f"{SSM_REQUEST_PREFIX}lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise RuntimeError(
+            "다른 readonly-prod.py 실행이 진행 중입니다. 끝난 뒤 다시 실행하세요."
+        ) from None
+    return lock
+
+
 def remove_leftover_requests():
-    """강제 종료(SIGKILL 등)로 남았을 수 있는 SSM 요청 임시 파일을 지운다. 그 안의 비밀번호는 이번 실행이 바꾼다."""
+    """강제 종료(SIGKILL 등)로 남았을 수 있는 SSM 요청 임시 파일을 지운다. 그 안의 비밀번호는 이번 실행이 바꾼다.
+
+    hold_single_run_lock을 얻은 뒤에만 부른다. 그래야 다른 실행이 쓰는 파일을 지우지 않는다.
+    """
     for leftover in Path(tempfile.gettempdir()).glob(f"{SSM_REQUEST_PREFIX}*.json"):
         leftover.unlink(missing_ok=True)
 
@@ -224,6 +244,7 @@ def main():
     parser.add_argument("--share-with-mate-dev", action="store_true")
     parser.add_argument("--apply", action="store_true", required=True)
     args = parser.parse_args()
+    lock = hold_single_run_lock()  # noqa: F841 - 프로세스가 끝날 때까지 잠금을 쥔다.
     remove_leftover_requests()
     ca = args.ca_bundle.resolve(strict=True)
     aws = bootstrap.aws
