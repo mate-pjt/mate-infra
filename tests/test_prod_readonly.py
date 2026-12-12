@@ -21,15 +21,20 @@ prod_sql = load("prod_sql", "prod-sql.py")
 SECRET = "synthetic-readonly-password-for-test"
 
 
-def test_grant_sql_only_grants_public_procurement_prefixes():
+def test_grant_sql_grants_all_tables_except_login_secrets():
     sql = readonly.grant_sql()
     assert "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM mate_prod_readonly" in sql
-    assert "ARRAY['bid_notice', 'nara_', 'industr', 'region']" in sql
     assert "GRANT SELECT ON public.%I TO mate_prod_readonly" in sql
-    # LIKE는 밑줄을 임의 한 글자로 보므로 접두사 비교는 starts_with로 한다.
-    assert "starts_with(c.relname, p)" in sql and " LIKE " not in sql
-    for personal in ("account", "admin", "compan", "business"):
-        assert all(not prefix.startswith(personal) for prefix in readonly.READABLE_PREFIXES)
+    assert "c.relname <> ALL (ARRAY[" in sql
+    for secret in (
+        "admin_account_credentials",
+        "account_login_sessions",
+        "platform_operators",
+        "admin_sessions",
+    ):
+        assert f"'{secret}'" in sql
+    # 이름 비교는 정확히 일치로 한다(LIKE는 밑줄을 임의 한 글자로 본다).
+    assert " LIKE " not in sql
 
 
 def test_role_sql_sets_read_only_defaults_and_uses_verifier_only():
@@ -47,8 +52,12 @@ def test_role_sql_sets_read_only_defaults_and_uses_verifier_only():
     assert "pg_terminate_backend(pid)" in sql
 
 
-def test_verify_sql_rejects_personal_table_and_write():
-    assert "NOT has_table_privilege('public.accounts', 'SELECT')" in readonly.VERIFY_SQL
+def test_verify_sql_rejects_secret_table_and_write():
+    assert "AND has_table_privilege('public.accounts', 'SELECT')" in readonly.VERIFY_SQL
+    assert (
+        "NOT has_table_privilege('public.admin_account_credentials', 'SELECT')"
+        in readonly.VERIFY_SQL
+    )
     assert "NOT has_table_privilege('public.bid_notices', 'INSERT')" in readonly.VERIFY_SQL
     assert "privilege_type <> 'SELECT'" in readonly.VERIFY_SQL
     assert "pg_auth_members" in readonly.VERIFY_SQL and "rolsuper" in readonly.VERIFY_SQL

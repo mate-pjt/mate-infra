@@ -5,7 +5,7 @@
 ## 계정 `mate_prod_readonly`
 
 - SELECT만 있다. 쓰기는 DB가 거절하고, 기본으로 읽기 전용 트랜잭션·`statement_timeout=60s`가 걸린다.
-- 읽을 수 있는 표는 공개 조달 데이터 접두사(`bid_notice*`, `nara_*`, `industr*`, `region*`)뿐이다. 회원·회사·관리자 표는 읽을 수 없다.
+- 모든 표를 읽을 수 있다. 로그인 비밀(비밀번호 해시·세션·인증 토큰)이 든 표 8개(`readonly-prod.py`의 `SECRET_TABLES`)만 뺀다. 이런 표가 새로 생기면 목록에 더한다.
 - 비밀번호는 자동 생성해 SSM SecureString `/mate/prod/readonly/password`에만 둔다. 사람은 외우지 않는다.
 
 ## 만들기·비밀번호 바꾸기 (사용자 Mac, 승인 필요)
