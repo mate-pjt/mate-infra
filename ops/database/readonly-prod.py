@@ -108,8 +108,11 @@ VERIFY_SQL = f"""SELECT current_user = '{READONLY_ROLE}'
   AND current_setting('transaction_read_only') = 'on'
   AND has_table_privilege('public.bid_notices', 'SELECT')
   AND has_table_privilege('public.accounts', 'SELECT')
-  AND NOT has_table_privilege('public.admin_account_credentials', 'SELECT')
-  AND NOT has_table_privilege('public.account_login_sessions', 'SELECT')
+  -- 비밀 표 중 이 DB에 있는 것은 하나도 읽을 수 없어야 한다. 운영에 아직 배포되지 않은 표도 있어서
+  -- 없는 표는 건너뛴다(to_regclass가 NULL을 돌려준다. has_table_privilege에 이름을 직접 넣으면 오류가 난다).
+  AND NOT EXISTS (SELECT 1 FROM unnest(ARRAY[{", ".join(f"'{t}'" for t in SECRET_TABLES)}]) AS t(name)
+                  WHERE to_regclass('public.' || t.name) IS NOT NULL
+                    AND has_table_privilege(to_regclass('public.' || t.name), 'SELECT'))
   AND NOT has_table_privilege('public.bid_notices', 'INSERT')
   AND NOT EXISTS (SELECT 1 FROM information_schema.role_table_grants
                   WHERE grantee = current_user AND privilege_type <> 'SELECT')

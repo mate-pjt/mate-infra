@@ -72,10 +72,15 @@ def test_role_sql_sets_read_only_defaults_and_uses_verifier_only():
 
 def test_verify_sql_rejects_secret_table_and_write():
     assert "AND has_table_privilege('public.accounts', 'SELECT')" in readonly.VERIFY_SQL
+    assert "NOT has_table_privilege('public.admin_account_credentials'" not in readonly.VERIFY_SQL
+    # 운영에 아직 없는 비밀 표가 있어도 검증이 오류로 멈추지 않게, 있는 표만 검사한다.
+    assert "to_regclass('public.' || t.name) IS NOT NULL" in readonly.VERIFY_SQL
     assert (
-        "NOT has_table_privilege('public.admin_account_credentials', 'SELECT')"
+        "AND has_table_privilege(to_regclass('public.' || t.name), 'SELECT'))"
         in readonly.VERIFY_SQL
     )
+    for secret in readonly.SECRET_TABLES:
+        assert f"'{secret}'" in readonly.VERIFY_SQL
     assert "NOT has_table_privilege('public.bid_notices', 'INSERT')" in readonly.VERIFY_SQL
     assert "privilege_type <> 'SELECT'" in readonly.VERIFY_SQL
     assert "pg_auth_members" in readonly.VERIFY_SQL and "rolsuper" in readonly.VERIFY_SQL
