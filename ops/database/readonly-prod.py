@@ -35,6 +35,7 @@ SECRET_TABLES = (
     "social_signup_transactions",  # 가입 token digest
 )
 MATE_DEV_ENV = "~/.config/mate/prod-readonly.env"
+SSM_REQUEST_PREFIX = "mate-readonly-ssm-"
 
 _spec = importlib.util.spec_from_file_location(
     "prod_bootstrap", Path(__file__).with_name("bootstrap-prod.py")
@@ -135,7 +136,8 @@ def put_parameter(profile, password):
 
     Mac의 AWS CLI는 file:///dev/stdin이나 file:///dev/fd/N 입력을 읽지 못해(Invalid JSON) 임시 파일을 쓴다.
     NamedTemporaryFile은 처음부터 소유자만 읽을 수 있게 만들고, 끝나면 지운다. SIGTERM·SIGHUP도 예외로 바꿔
-    파일을 지운 뒤 끝낸다(SIGKILL은 막을 수 없지만, 그 파일을 읽을 수 있는 같은 사용자는 SSM 값도 읽을 수 있다).
+    파일을 지운 뒤 기존 복구 안내와 함께 끝낸다. SIGKILL로 파일이 남으면 다음 실행이 시작할 때 지우고
+    (remove_leftover_requests) 비밀번호도 바꾸므로 남은 값은 쓸 수 없게 된다.
     """
     body = json.dumps(
         {
@@ -148,7 +150,8 @@ def put_parameter(profile, password):
     )
 
     def stop(signum, frame):
-        raise SystemExit(f"신호 {signum}를 받아 중단했습니다. SSM 저장 임시 파일은 지웠습니다.")
+        # RuntimeError로 올려 main()의 '같은 명령을 다시 실행하세요' 안내를 거치게 한다.
+        raise RuntimeError(f"신호 {signum}를 받아 중단했습니다. SSM 저장 임시 파일은 지웠습니다.")
 
     previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
@@ -160,7 +163,7 @@ def put_parameter(profile, password):
 
 def _put_parameter_file(profile, body):
     """요청 JSON을 권한 600 임시 파일에 써서 aws ssm put-parameter에 넘긴다."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json") as request:
+    with tempfile.NamedTemporaryFile("w", prefix=SSM_REQUEST_PREFIX, suffix=".json") as request:
         request.write(body)
         request.flush()
         result = subprocess.run(
@@ -184,6 +187,12 @@ def _put_parameter_file(profile, body):
         )
     if result.returncode:
         raise RuntimeError("SSM 저장 실패. 인증과 권한을 확인하세요. 비밀 출력은 생략했습니다.")
+
+
+def remove_leftover_requests():
+    """강제 종료(SIGKILL 등)로 남았을 수 있는 SSM 요청 임시 파일을 지운다. 그 안의 비밀번호는 이번 실행이 바꾼다."""
+    for leftover in Path(tempfile.gettempdir()).glob(f"{SSM_REQUEST_PREFIX}*.json"):
+        leftover.unlink(missing_ok=True)
 
 
 def share_with_mate_dev(host, password):
@@ -215,6 +224,7 @@ def main():
     parser.add_argument("--share-with-mate-dev", action="store_true")
     parser.add_argument("--apply", action="store_true", required=True)
     args = parser.parse_args()
+    remove_leftover_requests()
     ca = args.ca_bundle.resolve(strict=True)
     aws = bootstrap.aws
     if aws(args.profile, "sts", "get-caller-identity")["Account"] != "777171525176":

@@ -141,11 +141,27 @@ def test_put_parameter_removes_temp_file_on_sigterm(monkeypatch):
         raise AssertionError("SIGTERM이 예외로 바뀌어야 한다")
 
     monkeypatch.setattr(readonly.subprocess, "run", run)
-    with pytest.raises(SystemExit) as error:
+    # main()의 '같은 명령을 다시 실행하세요' 안내를 거치도록 RuntimeError로 올린다.
+    with pytest.raises(RuntimeError) as error:
         readonly.put_parameter("mate-admin", SECRET)
-    assert SECRET not in str(error.value)
-    assert not seen["path"].exists()
+    assert SECRET not in str(error.value) and "신호" in str(error.value)
+    assert not seen["path"].exists() and seen["path"].name.startswith("mate-readonly-ssm-")
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_main_removes_leftover_ssm_requests_first(monkeypatch, tmp_path):
+    """강제 종료로 남은 요청 파일은 다음 실행이 시작할 때 지우고, 다른 파일은 건드리지 않는다."""
+    monkeypatch.setattr(readonly.tempfile, "gettempdir", lambda: str(tmp_path))
+    leftover = tmp_path / "mate-readonly-ssm-abc.json"
+    leftover.write_text("synthetic")
+    other = tmp_path / "other.json"
+    other.write_text("keep")
+    monkeypatch.setattr(
+        "sys.argv", ["readonly-prod.py", "--ca-bundle", str(tmp_path / "missing.pem"), "--apply"]
+    )
+    with pytest.raises(FileNotFoundError):
+        readonly.main()
+    assert not leftover.exists() and other.exists()
 
 
 def test_share_with_mate_dev_writes_private_file_via_stdin(monkeypatch):
