@@ -45,8 +45,8 @@ def role_sql(verifier):
     """관리자로 실행할 계정 생성·비밀번호·기본 설정 SQL. 마지막 출력은 끊지 못한 기존 연결 수다(0이어야 한다).
 
     RDS 관리자는 슈퍼유저가 아니어서 SUPERUSER·REPLICATION·BYPASSRLS 속성을 ALTER ROLE에 적으면 거절된다.
-    그래서 새로 만들 때만 지정하고, 이미 있는 계정은 그 속성·다른 역할 소속·DB/스키마 CREATE 권한이
-    있으면 비밀번호를 바꾸기 전에 멈춘다.
+    그래서 새로 만들 때만 지정하고, 이미 있는 계정은 그 속성·다른 역할 소속·DB/스키마 CREATE 권한·
+    시퀀스 사용 권한이 있으면 비밀번호를 바꾸기 전에 멈춘다(표 권한만 거둬서는 이 권한들이 남는다).
     """
     return f"""BEGIN;
 SET standard_conforming_strings=on;
@@ -58,7 +58,10 @@ BEGIN
              AND (r.rolsuper OR r.rolreplication OR r.rolbypassrls
                   OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid)
                   OR has_database_privilege(r.oid, current_database(), 'CREATE')
-                  OR has_schema_privilege(r.oid, 'public', 'CREATE'))) THEN
+                  OR EXISTS (SELECT 1 FROM pg_namespace n
+                             WHERE has_schema_privilege(r.oid, n.oid, 'CREATE'))
+                  OR EXISTS (SELECT 1 FROM pg_class c WHERE c.relkind = 'S'
+                             AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(r.oid, c.oid, 'USAGE,UPDATE') END))) THEN
     RAISE EXCEPTION '{READONLY_ROLE}에 예상 밖 권한이 있어 멈춘다';
   END IF;
 END $$;
@@ -115,7 +118,9 @@ VERIFY_SQL = f"""SELECT current_user = '{READONLY_ROLE}'
   AND (SELECT NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
        FROM pg_roles WHERE rolname = current_user)
   AND NOT has_database_privilege(current_database(), 'CREATE')
-  AND NOT has_schema_privilege('public', 'CREATE')
+  AND NOT EXISTS (SELECT 1 FROM pg_namespace n WHERE has_schema_privilege(n.oid, 'CREATE'))
+  AND NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.relkind = 'S'
+                  AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(c.oid, 'USAGE,UPDATE') END)
   AND (SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid());
 """
 
@@ -211,11 +216,12 @@ def main():
         args.profile, "ssm", "get-parameter", "--name", APP_PASSWORD_PARAMETER, "--with-decryption"
     )["Parameter"]["Value"]
     password = secrets.token_urlsafe(32)
-    remaining = bootstrap.psql(
-        host, ca, "mate_admin", master["password"], role_sql(bootstrap.scram_verifier(password))
-    )
-    # 여기부터는 DB 비밀번호가 이미 바뀐 상태다. 실패하면 같은 명령을 다시 실행하면 새 비밀번호로 처음부터 다시 맞춘다.
+    # role_sql이 COMMIT까지 가면 DB 비밀번호가 바뀐다. 그 뒤 어디서 실패하든(시간 초과 포함) 같은 명령을
+    # 다시 실행하면 새 비밀번호로 처음부터 다시 맞추므로, 그 안내를 붙인다.
     try:
+        remaining = bootstrap.psql(
+            host, ca, "mate_admin", master["password"], role_sql(bootstrap.scram_verifier(password))
+        )
         if remaining.splitlines()[-1] != "0":
             raise RuntimeError("기존 연결을 끊지 못했습니다.")
         granted = bootstrap.psql(host, ca, "mate_prod_app", app_password, grant_sql())
@@ -224,9 +230,16 @@ def main():
         put_parameter(args.profile, password)
         if args.share_with_mate_dev:
             share_with_mate_dev(host, password)
-    except RuntimeError as error:
+    except Exception as error:
+        # RuntimeError 문구는 비밀값을 넣지 않게 직접 쓴 것이다. 다른 예외(시간 초과 등)는 상세를 감춘다.
+        reason = (
+            str(error)
+            if isinstance(error, RuntimeError)
+            else "하위 명령이 실패했거나 시간을 넘겼습니다."
+        )
         raise RuntimeError(
-            f"{error} DB 비밀번호는 이미 바뀌어 이전 접속 정보는 쓸 수 없습니다. 원인을 고친 뒤 같은 명령을 다시 실행하세요."
+            f"{reason} DB 비밀번호가 이미 바뀌었을 수 있어 이전 접속 정보는 쓰지 못할 수 있습니다."
+            " 원인을 고친 뒤 같은 명령을 다시 실행하세요."
         ) from None
     print(
         f"PASS: {READONLY_ROLE} 준비. SELECT 가능한 표 {granted.splitlines()[-1]}개, 읽기 전용·TLS 확인."

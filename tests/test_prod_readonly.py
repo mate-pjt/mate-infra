@@ -60,7 +60,9 @@ def test_role_sql_sets_read_only_defaults_and_uses_verifier_only():
         "rolbypassrls",
         "pg_auth_members",
         "has_database_privilege",
-        "has_schema_privilege",
+        "has_schema_privilege(r.oid, n.oid, 'CREATE')",
+        # 계획기가 relkind 조건보다 먼저 평가해도 시퀀스가 아닌 표에서 오류가 나지 않게 CASE로 감싼다.
+        "CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(r.oid, c.oid, 'USAGE,UPDATE') END",
     ):
         assert check in sql[:precheck]
     # 비밀번호를 바꾸면 기존 연결을 끊고, 끝나지 않은 연결 수를 마지막에 돌려준다.
@@ -78,7 +80,8 @@ def test_verify_sql_rejects_secret_table_and_write():
     assert "privilege_type <> 'SELECT'" in readonly.VERIFY_SQL
     assert "pg_auth_members" in readonly.VERIFY_SQL and "rolsuper" in readonly.VERIFY_SQL
     assert "NOT has_database_privilege(current_database(), 'CREATE')" in readonly.VERIFY_SQL
-    assert "NOT has_schema_privilege('public', 'CREATE')" in readonly.VERIFY_SQL
+    assert "WHERE has_schema_privilege(n.oid, 'CREATE')" in readonly.VERIFY_SQL
+    assert "THEN has_sequence_privilege(c.oid, 'USAGE,UPDATE') END" in readonly.VERIFY_SQL
 
 
 def capture(monkeypatch, module, returncode=0):
@@ -187,3 +190,36 @@ def test_failure_after_password_change_says_how_to_recover(monkeypatch, tmp_path
         readonly.main()
     message = str(error.value)
     assert "기존 연결을 끊지 못했습니다" in message and "같은 명령을 다시 실행" in message
+
+
+def test_timeout_after_password_change_also_says_how_to_recover(monkeypatch, tmp_path):
+    """시간 초과처럼 RuntimeError가 아닌 실패도 다시 실행 안내를 주고, 하위 명령 상세는 감춘다."""
+    ca = tmp_path / "ca.pem"
+    ca.write_text("synthetic")
+    answers = {
+        "sts": {"Account": "777171525176"},
+        "rds": {
+            "DBInstances": [
+                {
+                    "DBInstanceStatus": "available",
+                    "DBName": "mate_prod",
+                    "Endpoint": {"Address": "db.example.internal"},
+                    "MasterUserSecret": {"SecretArn": "arn:synthetic"},
+                }
+            ]
+        },
+        "secretsmanager": {"SecretString": '{"password": "synthetic-master"}'},
+        "ssm": {"Parameter": {"Value": "synthetic-app"}},
+    }
+
+    def timeout(*args):
+        raise subprocess.TimeoutExpired(["psql", "synthetic-detail"], 60)
+
+    monkeypatch.setattr(readonly.bootstrap, "aws", lambda profile, *args: answers[args[0]])
+    monkeypatch.setattr(readonly.bootstrap, "psql", timeout)
+    monkeypatch.setattr("sys.argv", ["readonly-prod.py", "--ca-bundle", str(ca), "--apply"])
+    with pytest.raises(RuntimeError) as error:
+        readonly.main()
+    message = str(error.value)
+    assert "시간을 넘겼습니다" in message and "같은 명령을 다시 실행" in message
+    assert "synthetic-detail" not in message
