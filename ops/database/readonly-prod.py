@@ -16,6 +16,7 @@ import importlib.util
 import json
 import secrets
 import subprocess
+import tempfile
 from pathlib import Path
 
 READONLY_ROLE = "mate_prod_readonly"
@@ -129,7 +130,11 @@ VERIFY_SQL = f"""SELECT current_user = '{READONLY_ROLE}'
 
 
 def put_parameter(profile, password):
-    """비밀번호를 명령 인자 대신 표준 입력으로 넘겨 SSM SecureString에 덮어쓴다."""
+    """비밀번호를 명령 인자 대신 권한 600 임시 파일로 넘겨 SSM SecureString에 덮어쓴다.
+
+    Mac의 AWS CLI는 file:///dev/stdin 입력을 읽지 못해(Invalid JSON) 임시 파일을 쓴다.
+    NamedTemporaryFile은 처음부터 소유자만 읽을 수 있게 만들고, 끝나면 지운다.
+    """
     body = json.dumps(
         {
             "Name": READONLY_PARAMETER,
@@ -139,26 +144,28 @@ def put_parameter(profile, password):
             "Description": "운영 DB 분석용 읽기 전용 계정 비밀번호 (ops/database/readonly-prod.py)",
         }
     )
-    result = subprocess.run(
-        [
-            "aws",
-            "--profile",
-            profile,
-            "--region",
-            "ap-northeast-2",
-            "ssm",
-            "put-parameter",
-            "--cli-input-json",
-            "file:///dev/stdin",
-            "--output",
-            "json",
-            "--no-cli-pager",
-        ],
-        input=body,
-        capture_output=True,
-        text=True,
-        timeout=45,
-    )
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as request:
+        request.write(body)
+        request.flush()
+        result = subprocess.run(
+            [
+                "aws",
+                "--profile",
+                profile,
+                "--region",
+                "ap-northeast-2",
+                "ssm",
+                "put-parameter",
+                "--cli-input-json",
+                f"file://{request.name}",
+                "--output",
+                "json",
+                "--no-cli-pager",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
     if result.returncode:
         raise RuntimeError("SSM 저장 실패. 인증과 권한을 확인하세요. 비밀 출력은 생략했습니다.")
 

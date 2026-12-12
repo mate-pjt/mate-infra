@@ -101,17 +101,28 @@ def capture(monkeypatch, module, returncode=0):
 
 
 @pytest.mark.parametrize("returncode", [0, 1])
-def test_put_parameter_sends_password_on_stdin_only(monkeypatch, returncode):
-    calls = capture(monkeypatch, readonly, returncode)
+def test_put_parameter_sends_password_via_private_temp_file_only(monkeypatch, returncode):
+    seen = {}
+
+    def run(command, **kwargs):
+        # Mac AWS CLI는 file:///dev/stdin을 읽지 못하므로 임시 파일 경로를 넘긴다.
+        path = Path(command[command.index("--cli-input-json") + 1].removeprefix("file://"))
+        seen.update(path=path, mode=path.stat().st_mode & 0o777, body=path.read_text())
+        seen.update(command=command, kwargs=kwargs)
+        return subprocess.CompletedProcess(command, returncode, "", "synthetic-error")
+
+    monkeypatch.setattr(readonly.subprocess, "run", run)
     if returncode:
         with pytest.raises(RuntimeError) as error:
             readonly.put_parameter("mate-admin", SECRET)
         assert SECRET not in str(error.value)
     else:
         readonly.put_parameter("mate-admin", SECRET)
-    command, kwargs = calls[0]
-    assert SECRET not in " ".join(command)
-    assert SECRET in kwargs["input"] and "SecureString" in kwargs["input"]
+    assert SECRET not in " ".join(seen["command"]) and "input" not in seen["kwargs"]
+    assert seen["mode"] == 0o600
+    assert SECRET in seen["body"] and "SecureString" in seen["body"]
+    # 끝나면 임시 파일을 지운다.
+    assert not seen["path"].exists()
 
 
 def test_share_with_mate_dev_writes_private_file_via_stdin(monkeypatch):
