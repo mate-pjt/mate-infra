@@ -26,6 +26,8 @@ def test_grant_sql_only_grants_public_procurement_prefixes():
     assert "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM mate_prod_readonly" in sql
     assert "ARRAY['bid_notice', 'nara_', 'industr', 'region']" in sql
     assert "GRANT SELECT ON public.%I TO mate_prod_readonly" in sql
+    # LIKE는 밑줄을 임의 한 글자로 보므로 접두사 비교는 starts_with로 한다.
+    assert "starts_with(c.relname, p)" in sql and " LIKE " not in sql
     for personal in ("account", "admin", "compan", "business"):
         assert all(not prefix.startswith(personal) for prefix in readonly.READABLE_PREFIXES)
 
@@ -37,11 +39,19 @@ def test_role_sql_sets_read_only_defaults_and_uses_verifier_only():
     assert "SET default_transaction_read_only = on" in sql
     assert "SET statement_timeout = '60s'" in sql
     assert "NOSUPERUSER NOCREATEDB NOCREATEROLE" in sql
+    # 이미 있는 계정도 권한 제한을 다시 걸고, 비밀번호를 바꾸면 기존 연결을 끊는다.
+    assert (
+        "ALTER ROLE mate_prod_readonly LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+        in sql
+    )
+    assert "pg_terminate_backend(pid)" in sql
 
 
 def test_verify_sql_rejects_personal_table_and_write():
     assert "NOT has_table_privilege('public.accounts', 'SELECT')" in readonly.VERIFY_SQL
     assert "NOT has_table_privilege('public.bid_notices', 'INSERT')" in readonly.VERIFY_SQL
+    assert "privilege_type <> 'SELECT'" in readonly.VERIFY_SQL
+    assert "pg_auth_members" in readonly.VERIFY_SQL and "rolsuper" in readonly.VERIFY_SQL
 
 
 def capture(monkeypatch, module, returncode=0):
@@ -74,6 +84,8 @@ def test_share_with_mate_dev_writes_private_file_via_stdin(monkeypatch):
     readonly.share_with_mate_dev("db.example.internal", SECRET)
     command, kwargs = calls[0]
     assert command[:2] == ["ssh", "mate-dev"] and "umask 077" in command[2]
+    # 기존 파일을 덮어써도 권한이 600이 되게 한다.
+    assert command[2].endswith("&& chmod 600 ~/.config/mate/prod-readonly.env")
     assert SECRET not in " ".join(command)
     assert kwargs["input"] == f"host=db.example.internal\npassword={SECRET}\n"
 

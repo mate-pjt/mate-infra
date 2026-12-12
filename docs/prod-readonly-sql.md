@@ -31,4 +31,4 @@ python3 ops/database/prod-sql.py            # Mac: psql 대화형 창
 
 ## 끄기
 
-mate-dev 접근만 끊으려면 mate-dev의 `~/.config/mate/prod-readonly.env`를 지우고 Mac에서 `readonly-prod.py`를 `--share-with-mate-dev` 없이 다시 실행해 비밀번호를 바꾼다. 계정을 없애려면 관리자로 `DROP OWNED BY mate_prod_readonly; DROP ROLE mate_prod_readonly;`를 실행한다.
+mate-dev 접근만 끊으려면 mate-dev의 `~/.config/mate/prod-readonly.env`를 지우고 Mac에서 `readonly-prod.py`를 `--share-with-mate-dev` 없이 다시 실행해 비밀번호를 바꾼다. 스크립트는 비밀번호를 바꾼 뒤 이 계정의 기존 연결도 끊는다. 계정을 없애려면 관리자로 `DROP OWNED BY mate_prod_readonly; DROP ROLE mate_prod_readonly;`를 실행한다.

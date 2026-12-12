@@ -37,12 +37,15 @@ def role_sql(verifier):
 SET standard_conforming_strings=on;
 SELECT 'CREATE ROLE {READONLY_ROLE} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS'
 WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{READONLY_ROLE}') \\gexec
-ALTER ROLE {READONLY_ROLE} PASSWORD '{verifier}';
+ALTER ROLE {READONLY_ROLE} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+    PASSWORD '{verifier}';
 ALTER ROLE {READONLY_ROLE} SET default_transaction_read_only = on;
 ALTER ROLE {READONLY_ROLE} SET statement_timeout = '60s';
 GRANT CONNECT ON DATABASE mate_prod TO {READONLY_ROLE};
 GRANT USAGE ON SCHEMA public TO {READONLY_ROLE};
 COMMIT;
+-- 비밀번호를 바꿔도 이미 인증된 연결은 남으므로 기존 연결을 끊는다.
+SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = '{READONLY_ROLE}';
 """
 
 
@@ -57,7 +60,7 @@ BEGIN
   FOR t IN SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
            WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm')
              AND pg_get_userbyid(c.relowner) = current_user
-             AND EXISTS (SELECT 1 FROM unnest(ARRAY[{prefixes}]) p WHERE c.relname LIKE p || '%')
+             AND EXISTS (SELECT 1 FROM unnest(ARRAY[{prefixes}]) p WHERE starts_with(c.relname, p))
   LOOP
     EXECUTE format('GRANT SELECT ON public.%I TO {READONLY_ROLE}', t.relname);
     granted := granted + 1;
@@ -75,6 +78,12 @@ VERIFY_SQL = f"""SELECT current_user = '{READONLY_ROLE}'
   AND has_table_privilege('public.bid_notices', 'SELECT')
   AND NOT has_table_privilege('public.accounts', 'SELECT')
   AND NOT has_table_privilege('public.bid_notices', 'INSERT')
+  AND NOT EXISTS (SELECT 1 FROM information_schema.role_table_grants
+                  WHERE grantee = current_user AND privilege_type <> 'SELECT')
+  AND NOT EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member
+                  WHERE r.rolname = current_user)
+  AND (SELECT NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+       FROM pg_roles WHERE rolname = current_user)
   AND (SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid());
 """
 
@@ -117,7 +126,11 @@ def put_parameter(profile, password):
 def share_with_mate_dev(host, password):
     """mate-dev에 접속 정보를 권한 600 파일로 쓴다. 값은 표준 입력으로만 넘긴다."""
     result = subprocess.run(
-        ["ssh", "mate-dev", f"umask 077 && mkdir -p ~/.config/mate && cat > {MATE_DEV_ENV}"],
+        [
+            "ssh",
+            "mate-dev",
+            f"umask 077 && mkdir -p ~/.config/mate && cat > {MATE_DEV_ENV} && chmod 600 {MATE_DEV_ENV}",
+        ],
         input=f"host={host}\npassword={password}\n",
         capture_output=True,
         text=True,
