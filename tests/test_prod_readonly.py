@@ -1,6 +1,8 @@
 """운영 DB 읽기 전용 계정 도구가 권한을 좁게 주고 비밀번호를 인자·출력에 넣지 않는지 합성 값으로 검사한다."""
 
 import importlib.util
+import os
+import signal
 import subprocess
 from pathlib import Path
 
@@ -19,6 +21,13 @@ def load(name, file):
 readonly = load("prod_readonly", "readonly-prod.py")
 prod_sql = load("prod_sql", "prod-sql.py")
 SECRET = "synthetic-readonly-password-for-test"
+
+
+@pytest.fixture(autouse=True)
+def isolated_tempdir(monkeypatch, tmp_path):
+    """main()이 실제 임시 디렉터리의 잠금·요청 파일을 건드리지 않게 테스트마다 격리한다."""
+    monkeypatch.setattr(readonly.tempfile, "gettempdir", lambda: str(tmp_path))
+    return tmp_path
 
 
 def test_grant_sql_grants_all_tables_except_login_secrets():
@@ -101,17 +110,64 @@ def capture(monkeypatch, module, returncode=0):
 
 
 @pytest.mark.parametrize("returncode", [0, 1])
-def test_put_parameter_sends_password_on_stdin_only(monkeypatch, returncode):
-    calls = capture(monkeypatch, readonly, returncode)
+def test_put_parameter_sends_password_via_private_temp_file_only(monkeypatch, returncode):
+    seen = {}
+
+    def run(command, **kwargs):
+        # Mac AWS CLI는 file:///dev/stdin을 읽지 못하므로 임시 파일 경로를 넘긴다.
+        argument = command[command.index("--cli-input-json") + 1]
+        assert argument.startswith("file://")
+        path = Path(argument[len("file://") :])
+        seen.update(path=path, mode=path.stat().st_mode & 0o777, body=path.read_text())
+        seen.update(command=command, kwargs=kwargs)
+        return subprocess.CompletedProcess(command, returncode, "", "synthetic-error")
+
+    monkeypatch.setattr(readonly.subprocess, "run", run)
     if returncode:
         with pytest.raises(RuntimeError) as error:
             readonly.put_parameter("mate-admin", SECRET)
         assert SECRET not in str(error.value)
     else:
         readonly.put_parameter("mate-admin", SECRET)
-    command, kwargs = calls[0]
-    assert SECRET not in " ".join(command)
-    assert SECRET in kwargs["input"] and "SecureString" in kwargs["input"]
+    assert SECRET not in " ".join(seen["command"]) and "input" not in seen["kwargs"]
+    assert seen["mode"] == 0o600
+    assert SECRET in seen["body"] and "SecureString" in seen["body"]
+    # 끝나면 임시 파일을 지운다.
+    assert not seen["path"].exists()
+
+
+def test_put_parameter_removes_temp_file_on_sigterm(monkeypatch):
+    """AWS CLI 응답을 기다리다 SIGTERM을 받아도 비밀번호가 든 임시 파일을 지우고, 신호 처리기를 되돌린다."""
+    seen = {}
+    before = signal.getsignal(signal.SIGTERM)
+
+    def run(command, **kwargs):
+        argument = command[command.index("--cli-input-json") + 1]
+        seen["path"] = Path(argument[len("file://") :])
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("SIGTERM이 예외로 바뀌어야 한다")
+
+    monkeypatch.setattr(readonly.subprocess, "run", run)
+    # main()의 '같은 명령을 다시 실행하세요' 안내를 거치도록 RuntimeError로 올린다.
+    with pytest.raises(RuntimeError) as error:
+        readonly.put_parameter("mate-admin", SECRET)
+    assert SECRET not in str(error.value) and "신호" in str(error.value)
+    assert not seen["path"].exists() and seen["path"].name.startswith("mate-readonly-ssm-")
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_main_removes_leftover_ssm_requests_first(monkeypatch, tmp_path):
+    """강제 종료로 남은 요청 파일은 다음 실행이 시작할 때 지우고, 다른 파일은 건드리지 않는다."""
+    leftover = tmp_path / "mate-readonly-ssm-abc.json"
+    leftover.write_text("synthetic")
+    other = tmp_path / "other.json"
+    other.write_text("keep")
+    monkeypatch.setattr(
+        "sys.argv", ["readonly-prod.py", "--ca-bundle", str(tmp_path / "missing.pem"), "--apply"]
+    )
+    with pytest.raises(FileNotFoundError):
+        readonly.main()
+    assert not leftover.exists() and other.exists()
 
 
 def test_share_with_mate_dev_writes_private_file_via_stdin(monkeypatch):
@@ -228,3 +284,40 @@ def test_timeout_after_password_change_also_says_how_to_recover(monkeypatch, tmp
     message = str(error.value)
     assert "시간을 넘겼습니다" in message and "같은 명령을 다시 실행" in message
     assert "synthetic-detail" not in message
+
+
+def test_second_run_stops_without_touching_first_runs_request(monkeypatch, tmp_path):
+    """다른 실행이 잠금을 쥐고 있으면 그 실행의 요청 파일을 지우지 않고 바로 멈춘다."""
+    first = readonly.hold_single_run_lock()
+    in_use = tmp_path / "mate-readonly-ssm-inuse.json"
+    in_use.write_text("synthetic")
+    monkeypatch.setattr(
+        "sys.argv", ["readonly-prod.py", "--ca-bundle", str(tmp_path / "missing.pem"), "--apply"]
+    )
+    with pytest.raises(RuntimeError) as error:
+        readonly.main()
+    assert "다른 readonly-prod.py 실행이 진행 중" in str(error.value)
+    assert in_use.exists()
+    os.close(first)
+
+
+def test_lock_does_not_follow_symlink_or_truncate_target(tmp_path):
+    """잠금 파일 자리에 심볼릭 링크가 있으면 대상 파일을 비우지 않고 멈춘다."""
+    target = tmp_path / "operator-config"
+    target.write_text("keep")
+    (tmp_path / "mate-readonly-ssm-lock").symlink_to(target)
+    with pytest.raises(RuntimeError) as error:
+        readonly.hold_single_run_lock()
+    assert "잠금 파일을 열 수 없습니다" in str(error.value)
+    assert target.read_text() == "keep"
+
+
+def test_lock_file_is_private_and_keeps_content(tmp_path):
+    """잠금 파일은 권한 600으로 만들고, 이미 있던 내용을 비우지 않는다."""
+    lock_path = tmp_path / "mate-readonly-ssm-lock"
+    lock = readonly.hold_single_run_lock()
+    assert lock_path.stat().st_mode & 0o777 == 0o600
+    os.close(lock)
+    lock_path.write_text("existing")
+    os.close(readonly.hold_single_run_lock())
+    assert lock_path.read_text() == "existing"

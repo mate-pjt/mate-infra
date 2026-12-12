@@ -12,10 +12,14 @@ SELECT 권한을 새로 맞춘다(새 수집 표가 생겼을 때도 다시 실�
 """
 
 import argparse
+import fcntl
 import importlib.util
 import json
+import os
 import secrets
+import signal
 import subprocess
+import tempfile
 from pathlib import Path
 
 READONLY_ROLE = "mate_prod_readonly"
@@ -33,6 +37,7 @@ SECRET_TABLES = (
     "social_signup_transactions",  # 가입 token digest
 )
 MATE_DEV_ENV = "~/.config/mate/prod-readonly.env"
+SSM_REQUEST_PREFIX = "mate-readonly-ssm-"
 
 _spec = importlib.util.spec_from_file_location(
     "prod_bootstrap", Path(__file__).with_name("bootstrap-prod.py")
@@ -129,7 +134,13 @@ VERIFY_SQL = f"""SELECT current_user = '{READONLY_ROLE}'
 
 
 def put_parameter(profile, password):
-    """비밀번호를 명령 인자 대신 표준 입력으로 넘겨 SSM SecureString에 덮어쓴다."""
+    """비밀번호를 명령 인자 대신 권한 600 임시 파일로 넘겨 SSM SecureString에 덮어쓴다.
+
+    Mac의 AWS CLI는 file:///dev/stdin이나 file:///dev/fd/N 입력을 읽지 못해(Invalid JSON) 임시 파일을 쓴다.
+    NamedTemporaryFile은 처음부터 소유자만 읽을 수 있게 만들고, 끝나면 지운다. SIGTERM·SIGHUP도 예외로 바꿔
+    파일을 지운 뒤 기존 복구 안내와 함께 끝낸다. SIGKILL로 파일이 남으면 다음 실행이 시작할 때 지우고
+    (remove_leftover_requests) 비밀번호도 바꾸므로 남은 값은 쓸 수 없게 된다.
+    """
     body = json.dumps(
         {
             "Name": READONLY_PARAMETER,
@@ -139,28 +150,77 @@ def put_parameter(profile, password):
             "Description": "운영 DB 분석용 읽기 전용 계정 비밀번호 (ops/database/readonly-prod.py)",
         }
     )
-    result = subprocess.run(
-        [
-            "aws",
-            "--profile",
-            profile,
-            "--region",
-            "ap-northeast-2",
-            "ssm",
-            "put-parameter",
-            "--cli-input-json",
-            "file:///dev/stdin",
-            "--output",
-            "json",
-            "--no-cli-pager",
-        ],
-        input=body,
-        capture_output=True,
-        text=True,
-        timeout=45,
-    )
+
+    def stop(signum, frame):
+        # RuntimeError로 올려 main()의 '같은 명령을 다시 실행하세요' 안내를 거치게 한다.
+        raise RuntimeError(f"신호 {signum}를 받아 중단했습니다. SSM 저장 임시 파일은 지웠습니다.")
+
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        _put_parameter_file(profile, body)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _put_parameter_file(profile, body):
+    """요청 JSON을 권한 600 임시 파일에 써서 aws ssm put-parameter에 넘긴다."""
+    with tempfile.NamedTemporaryFile("w", prefix=SSM_REQUEST_PREFIX, suffix=".json") as request:
+        request.write(body)
+        request.flush()
+        result = subprocess.run(
+            [
+                "aws",
+                "--profile",
+                profile,
+                "--region",
+                "ap-northeast-2",
+                "ssm",
+                "put-parameter",
+                "--cli-input-json",
+                f"file://{request.name}",
+                "--output",
+                "json",
+                "--no-cli-pager",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
     if result.returncode:
         raise RuntimeError("SSM 저장 실패. 인증과 권한을 확인하세요. 비밀 출력은 생략했습니다.")
+
+
+def hold_single_run_lock():
+    """이 스크립트가 한 번에 하나만 돌게 잠근다. 동시에 돌면 비밀번호를 서로 덮어쓰고 요청 파일 정리도 엉킨다.
+
+    돌려준 파일 디스크립터를 프로세스가 끝날 때까지 열어 두어야 잠금이 유지된다.
+    """
+    path = Path(tempfile.gettempdir()) / f"{SSM_REQUEST_PREFIX}lock"
+    try:
+        # 심볼릭 링크를 따라가지 않고(O_NOFOLLOW), 내용을 비우지 않는다(O_TRUNC 없음).
+        lock = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        raise RuntimeError(
+            f"잠금 파일을 열 수 없습니다(심볼릭 링크인지 확인하세요): {path}"
+        ) from None
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock)
+        raise RuntimeError(
+            "다른 readonly-prod.py 실행이 진행 중입니다. 끝난 뒤 다시 실행하세요."
+        ) from None
+    return lock
+
+
+def remove_leftover_requests():
+    """강제 종료(SIGKILL 등)로 남았을 수 있는 SSM 요청 임시 파일을 지운다. 그 안의 비밀번호는 이번 실행이 바꾼다.
+
+    hold_single_run_lock을 얻은 뒤에만 부른다. 그래야 다른 실행이 쓰는 파일을 지우지 않는다.
+    """
+    for leftover in Path(tempfile.gettempdir()).glob(f"{SSM_REQUEST_PREFIX}*.json"):
+        leftover.unlink(missing_ok=True)
 
 
 def share_with_mate_dev(host, password):
@@ -192,6 +252,8 @@ def main():
     parser.add_argument("--share-with-mate-dev", action="store_true")
     parser.add_argument("--apply", action="store_true", required=True)
     args = parser.parse_args()
+    lock = hold_single_run_lock()  # noqa: F841 - 프로세스가 끝날 때까지 잠금을 쥔다.
+    remove_leftover_requests()
     ca = args.ca_bundle.resolve(strict=True)
     aws = bootstrap.aws
     if aws(args.profile, "sts", "get-caller-identity")["Account"] != "777171525176":
