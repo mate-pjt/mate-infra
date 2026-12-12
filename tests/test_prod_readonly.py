@@ -298,4 +298,26 @@ def test_second_run_stops_without_touching_first_runs_request(monkeypatch, tmp_p
         readonly.main()
     assert "다른 readonly-prod.py 실행이 진행 중" in str(error.value)
     assert in_use.exists()
-    first.close()
+    os.close(first)
+
+
+def test_lock_does_not_follow_symlink_or_truncate_target(tmp_path):
+    """잠금 파일 자리에 심볼릭 링크가 있으면 대상 파일을 비우지 않고 멈춘다."""
+    target = tmp_path / "operator-config"
+    target.write_text("keep")
+    (tmp_path / "mate-readonly-ssm-lock").symlink_to(target)
+    with pytest.raises(RuntimeError) as error:
+        readonly.hold_single_run_lock()
+    assert "잠금 파일을 열 수 없습니다" in str(error.value)
+    assert target.read_text() == "keep"
+
+
+def test_lock_file_is_private_and_keeps_content(tmp_path):
+    """잠금 파일은 권한 600으로 만들고, 이미 있던 내용을 비우지 않는다."""
+    lock_path = tmp_path / "mate-readonly-ssm-lock"
+    lock = readonly.hold_single_run_lock()
+    assert lock_path.stat().st_mode & 0o777 == 0o600
+    os.close(lock)
+    lock_path.write_text("existing")
+    os.close(readonly.hold_single_run_lock())
+    assert lock_path.read_text() == "existing"

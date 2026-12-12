@@ -15,6 +15,7 @@ import argparse
 import fcntl
 import importlib.util
 import json
+import os
 import secrets
 import signal
 import subprocess
@@ -193,13 +194,20 @@ def _put_parameter_file(profile, body):
 def hold_single_run_lock():
     """이 스크립트가 한 번에 하나만 돌게 잠근다. 동시에 돌면 비밀번호를 서로 덮어쓰고 요청 파일 정리도 엉킨다.
 
-    돌려준 파일을 프로세스가 끝날 때까지 쥐고 있어야 잠금이 유지된다.
+    돌려준 파일 디스크립터를 프로세스가 끝날 때까지 열어 두어야 잠금이 유지된다.
     """
-    lock = open(Path(tempfile.gettempdir()) / f"{SSM_REQUEST_PREFIX}lock", "w")
+    path = Path(tempfile.gettempdir()) / f"{SSM_REQUEST_PREFIX}lock"
+    try:
+        # 심볼릭 링크를 따라가지 않고(O_NOFOLLOW), 내용을 비우지 않는다(O_TRUNC 없음).
+        lock = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        raise RuntimeError(
+            f"잠금 파일을 열 수 없습니다(심볼릭 링크인지 확인하세요): {path}"
+        ) from None
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        lock.close()
+        os.close(lock)
         raise RuntimeError(
             "다른 readonly-prod.py 실행이 진행 중입니다. 끝난 뒤 다시 실행하세요."
         ) from None
