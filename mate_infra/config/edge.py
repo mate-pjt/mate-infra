@@ -1,5 +1,6 @@
 import re
 from dataclasses import dataclass
+from ipaddress import IPv4Address
 
 import pulumi
 
@@ -79,8 +80,12 @@ class EdgeConfig:
     publish_test_api: bool = False
     publish_prod_api: bool = False
     mailpit_access: MailpitAccessConfig | None = None
+    api_proxy_ipv4: str | None = None
 
     def __post_init__(self) -> None:
+        if self.api_proxy_ipv4 is not None:
+            IPv4Address(self.api_proxy_ipv4)
+
         for name, value in (
             ("accountId", self.account_id),
             ("zoneId", self.zone_id),
@@ -111,6 +116,7 @@ class EdgeConfig:
             account_id=config.require("accountId"),
             zone_id=config.require("zoneId"),
             domain=config.require("domain"),
+            api_proxy_ipv4=config.get("apiProxyIpv4"),
             publish_test_api=(config.get_bool("publishTestApi") or False),
             publish_prod_api=(config.get_bool("publishProdApi") or False),
             mailpit_access=MailpitAccessConfig.from_mapping(mailpit)
