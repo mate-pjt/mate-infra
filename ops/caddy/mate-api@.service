@@ -1,0 +1,9 @@
+[Unit]
+Description=Mate API HAProxy relay %i
+Requires=mate-api@%i.socket
+After=mate-api@%i.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:%i
+DynamicUser=yes
+NoNewPrivileges=yes

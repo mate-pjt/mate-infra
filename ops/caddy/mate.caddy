@@ -1,0 +1,12 @@
+
+api-test.mate-bid.com {
+    reverse_proxy 10.50.0.32:18081 {
+        header_up CF-Connecting-IP {remote_host}
+    }
+}
+
+api.mate-bid.com {
+    reverse_proxy 10.50.0.32:18080 {
+        header_up CF-Connecting-IP {remote_host}
+    }
+}
