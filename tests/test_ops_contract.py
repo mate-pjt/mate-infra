@@ -64,7 +64,12 @@ def test_mailpit_is_loopback_and_vpn_only_and_only_test_backend_trusts_it():
         "SPRING_FLYWAY_ENABLED": "true",
         "MATE_RUNTIME_MAILPIT_HOST": "10.60.0.2",
         "MATE_RUNTIME_MAILPIT_PORT": "1025",
+        "MATE_RUNTIME_COMPANY_REGISTRATION_WORKERS_ENABLED": "true",
     }
+    assert (
+        "MATE_RUNTIME_COMPANY_REGISTRATION_WORKERS_ENABLED"
+        not in (compose("backend")["services"]["backend"]["environment"])
+    )
     assert not any(
         "MAILPIT" in key for key in compose("backend")["services"]["backend"]["environment"]
     )
