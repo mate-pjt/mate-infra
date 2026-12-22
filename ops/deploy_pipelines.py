@@ -84,6 +84,8 @@ CHECK_MIGRATIONS = (
     "--migration-wait-timeout",
     "5",
 )
+# Airflow 3.2.1이 schema가 다를 때만 stderr에 쓰는 문구다. 접속 오류 같은 다른 실패에는 나오지 않는다.
+SCHEMA_OUTDATED = b"There are still unapplied migrations"
 GATE_SQL = """SELECT CASE WHEN count(*)=0 THEN '0'
 WHEN count(*)=2 AND count(*) FILTER (WHERE tgenabled='A' AND tgtype=31
 AND tgrelid IN ('public.dag_run'::regclass,'public.task_instance'::regclass)
@@ -202,8 +204,11 @@ class Deployment:
         self.image = validate_image(image)
         self.env = environment | {"PIPELINES_IMAGE": image}
 
-    def docker(self, *args, stdin=None, timeout=120):
-        """stderr와 비밀 환경을 노출하지 않으며 고정 Docker socket만 사용한다."""
+    def docker(self, *args, stdin=None, timeout=120, negative=None):
+        """stderr와 비밀 환경을 노출하지 않으며 고정 Docker socket만 사용한다.
+
+        negative는 "아니오"라는 답을 뜻하는 stderr 문구다. 그 문구로 실패했을 때만 None을 돌려준다.
+        """
         try:
             result = subprocess.run(
                 [*DOCKER, *args],
@@ -218,10 +223,12 @@ class Deployment:
                 "Deployment command timed out or could not start; inspect state."
             ) from None
         if result.returncode:
+            if negative and negative in result.stderr:
+                return None
             raise RuntimeError("Deployment command failed; sensitive output suppressed.")
         return result.stdout
 
-    def compose(self, *args, timeout=120):
+    def compose(self, *args, timeout=120, negative=None):
         """암묵적 .env/project-directory/runner cwd 입력을 배제한 고정 Compose 호출이다."""
         return self.docker(
             "compose",
@@ -235,6 +242,7 @@ class Deployment:
             str(ROOT / "compose/pipelines.yaml"),
             *args,
             timeout=timeout,
+            negative=negative,
         )
 
     def sql(self, sql):
@@ -454,16 +462,11 @@ class Deployment:
         )
 
     def schema_current(self):
-        """새 이미지가 기대하는 schema와 지금 DB를 비교만 한다. 다르다고 답했을 때만 migration 경로로 간다."""
-        try:
-            self.compose(*CHECK_MIGRATIONS)
-        except RuntimeError as error:
-            # 시간 초과·시작 실패는 답이 아니고 확인용 컨테이너가 남을 수 있다. 서비스를 멈추기 전에 거절한다.
-            if not str(error).startswith("Deployment command failed"):
-                raise
-            self.containers()
-            return False
-        return True
+        """새 이미지가 기대하는 schema와 지금 DB를 비교만 한다. 답을 얻지 못하면 서비스를 멈추기 전에 거절한다."""
+        if self.compose(*CHECK_MIGRATIONS, negative=SCHEMA_OUTDATED) is not None:
+            return True
+        self.containers()  # 확인용 컨테이너가 남았으면 뒤의 종료·복구가 막히므로 여기서 거절한다.
+        return False
 
     def run(self, credentials):
         """검증→수집 중 준비→idle gate→안전 종료→필요할 때만 migration→readiness 순서를 지킨다."""

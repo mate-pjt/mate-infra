@@ -136,7 +136,8 @@ DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하�
    운영 이미지의 revision 라벨은 main HEAD가 아니라 "실행 내용이 마지막으로 바뀐 commit"일 수 있다.
    같은 digest를 다시 배포하면 재기동 요청으로 보고 항상 아래 절차를 모두 실행한다.
    달라졌으면 수집이 도는 동안 새 이미지로 `db check-migrations`를 실행한다. schema가 이미 맞으면 9번의 backup을
-   **여기서 미리 끝낸다.** 확인 명령이 시간 초과되거나 확인용 컨테이너가 남거나 backup이 실패하면 멈춘 것 없이 거절한다.
+   **여기서 미리 끝낸다.** Airflow가 "적용하지 않은 migration이 있다"고 답했을 때만 schema가 다른 것으로 본다.
+   접속 오류·시간 초과처럼 답을 얻지 못했거나 확인용 컨테이너가 남거나 backup이 실패하면 멈춘 것 없이 거절한다.
 4. admission이 열려 있으면 켜진 DAG id를 검증해 `deployment.json`에 `phase=draining`, `paused_dags`로 **먼저 기록**하고
    그 DAG만 pause한다. 이후 끊기면 non-ready 기록이 다음 배포를 막고, 다시 켤 DAG 목록이 남는다.
 5. 켜진 DAG가 0개이고 실행 중 task가 0개가 될 때까지 최대 600초 기다린다. 멈춰 있어도 되는 task 상태는

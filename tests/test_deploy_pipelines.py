@@ -239,6 +239,28 @@ def test_drain_retries_only_rolled_back_gate_installation(monkeypatch):
     assert state["closed"]
 
 
+@pytest.mark.parametrize(
+    "code,stderr,expected",
+    [
+        (0, b"", b"ok"),
+        (1, b"TimeoutError: There are still unapplied migrations after 5 seconds.", None),
+        (1, b"OperationalError: password authentication failed", RuntimeError),
+    ],
+)
+def test_only_explicit_schema_answer_counts_as_outdated(monkeypatch, code, stderr, expected):
+    result = subprocess.CompletedProcess([], code, b"ok", stderr)
+    monkeypatch.setattr(deploy.subprocess, "run", lambda *a, **k: result)
+    deployment = deploy.Deployment(IMAGE, {})
+    if expected is RuntimeError:
+        with pytest.raises(RuntimeError, match="sensitive output suppressed"):
+            deployment.compose(*deploy.CHECK_MIGRATIONS, negative=deploy.SCHEMA_OUTDATED)
+    else:
+        assert (
+            deployment.compose(*deploy.CHECK_MIGRATIONS, negative=deploy.SCHEMA_OUTDATED)
+            == expected
+        )
+
+
 def test_changed_gate_sql_fails_before_waiting_or_installing(tmp_path, monkeypatch):
     (tmp_path / "airflow_runtime").mkdir()
     (tmp_path / "airflow_runtime/close_admission.sql").write_text("BEGIN; COMMIT;")
@@ -357,7 +379,7 @@ class SyntheticDeployment(deploy.Deployment):
         self.busy = False
         self.fail_at = None
         self.schema_outdated = False
-        self.check_error = "Deployment command failed; sensitive output suppressed."
+        self.check_error = None
         self.leftover = False
         self.metadata_health = "healthy"
         self.gate_state = None
@@ -454,16 +476,20 @@ class SyntheticDeployment(deploy.Deployment):
             and self.fail_at == "migrate"
         ):
             raise RuntimeError("fixture")
+        if args == deploy.CHECK_MIGRATIONS and self.check_error:
+            raise RuntimeError(self.check_error)
         if args == deploy.CHECK_MIGRATIONS and self.schema_outdated:
+            assert kwargs == {"negative": deploy.SCHEMA_OUTDATED}
             self.schema_outdated = False  # 다음 확인은 migrate 뒤에 온다.
             self.leftover = self.fail_at == "leftover"
-            raise RuntimeError(self.check_error)
+            return None
         if args[0] == "config":
             return "".join(f"{s} {value}\n" for s, value in self.file_hashes.items()).encode()
         if args[0] == "up":
             if self.fail_at == "up":
                 raise RuntimeError("fixture")
             self.current_image = self.image
+        return b""
 
     def readiness(self):
         self.events.append(("ready",))
@@ -521,16 +547,22 @@ def test_failed_preparation_leaves_collection_running(synthetic_deployment):
     assert ("pause",) not in deployment.events and ("stop",) not in deployment.events
 
 
-@pytest.mark.parametrize("problem", ["timeout", "leftover"])
+@pytest.mark.parametrize("problem", ["timeout", "failed", "leftover"])
 def test_unanswered_schema_check_is_refused_before_collection_stops(synthetic_deployment, problem):
     deployment, directory = synthetic_deployment
     before = (directory / "deployment.json").read_bytes()
-    deployment.schema_outdated = True
-    if problem == "timeout":
-        deployment.check_error = "Deployment command timed out or could not start; inspect state."
-    else:
+    messages = {
+        "timeout": "Deployment command timed out or could not start; inspect state.",
+        # 접속 오류처럼 확인 명령 자체가 실패하고 컨테이너는 정리된 경우다.
+        "failed": "Deployment command failed; sensitive output suppressed.",
+        "leftover": "Unexpected pipelines container; manual inspection required.",
+    }
+    message = messages[problem]
+    if problem == "leftover":
+        deployment.schema_outdated = True
         deployment.fail_at = "leftover"
-    message = "timed out" if problem == "timeout" else "Unexpected pipelines container"
+    else:
+        deployment.check_error = message
     with pytest.raises(RuntimeError, match=message):
         deployment.run(secrets())
     # 확인용 컨테이너가 남아도 기존 서비스와 기록은 그대로여야 한다.
