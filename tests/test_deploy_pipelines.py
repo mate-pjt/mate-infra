@@ -392,6 +392,7 @@ class SyntheticDeployment(deploy.Deployment):
         self.unloadable = set()
         self.code_dags = [f"dag-{i}" for i in range(11)]
         self.registered = len(self.code_dags)
+        self.leftovers = 0
         self.loaded_since = []
         # 마지막 layer가 수집 코드다. 기본은 실행 환경과 코드가 모두 바뀐 배포다.
         self.contents = {
@@ -472,7 +473,11 @@ class SyntheticDeployment(deploy.Deployment):
             assert f"bundle_version='{self.current_release()}'" in value
             assert all(f"'{dag}'" in value for dag in self.code_dags)
             self.loaded_since.append(float(re.search(r"to_timestamp\((.+?)\)", value)[1]))
-            return "0" if self.current_release() in self.unloadable else str(self.registered)
+            return (
+                "0"
+                if self.current_release() in self.unloadable
+                else str(self.registered - self.leftovers)
+            )
         if "CREATE TRIGGER" in value:
             self.events.append(("close",))
             self.closed = True
@@ -748,13 +753,17 @@ def test_code_that_is_not_picked_up_returns_to_previous_release(code_only_deploy
     assert not RESTARTS & set(deployment.events)
 
 
+@pytest.mark.parametrize("problem", ["registered", "leftovers"])
 @pytest.mark.parametrize("code_only", [True, False])
-def test_unregistered_new_dag_never_counts_as_loaded(code_only_deployment, code_only):
-    """기존 DAG만 읽히고 새 DAG가 빠졌거나 아직 읽는 중이면 수집을 새 코드로 넘기지 않는다."""
+def test_missing_or_leftover_dag_never_counts_as_loaded(code_only_deployment, code_only, problem):
+    """새 DAG가 덜 읽혔거나 삭제한 DAG가 아직 켜져 있으면 배포를 끝내지 않는다."""
     deployment, directory = code_only_deployment
     if not code_only:
         deployment.contents[IMAGE]["RootFS"] = {"Layers": ["base2", "new"]}
-    deployment.registered -= 1
+    if problem == "registered":
+        deployment.registered -= 1
+    else:
+        deployment.leftovers = 1
     with pytest.raises(RuntimeError):
         deployment.run(secrets())
     phase = json.loads((directory / "deployment.json").read_text())["phase"]

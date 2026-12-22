@@ -90,9 +90,13 @@ CHECK_MIGRATIONS = (
 )
 # Airflow 3.2.1이 schema가 다를 때만 stderr에 쓰는 문구다. 접속 오류 같은 다른 실패에는 나오지 않는다.
 SCHEMA_OUTDATED = b"There are still unapplied migrations"
-# processor를 다시 켠 뒤 그 릴리스로 읽힌 DAG 수다. 이전에 읽은 기록이나 heartbeat는 증거로 보지 않는다.
-LOADED_SQL = """SELECT count(*) FROM public.dag WHERE dag_id IN ({}) AND NOT is_stale
-AND bundle_version='{}' AND last_parsed_time > to_timestamp({});"""
+# processor를 다시 켠 뒤 그 릴리스로 읽힌 DAG 수에서, 릴리스에 없는데 아직 꺼지지 않은 DAG 수를 뺀다.
+# 이전에 읽은 기록이나 heartbeat는 증거로 보지 않는다.
+LOADED_SQL = """SELECT count(*) FILTER (WHERE dag_id IN ({0}) AND bundle_version='{1}'
+AND last_parsed_time > to_timestamp({2})) - count(*) FILTER (WHERE dag_id NOT IN ({0}))
+FROM public.dag WHERE NOT is_stale;"""
+# 남은 파일에서 빠진 DAG를 Airflow가 끄기까지 기본 설정으로 2분을 넘을 수 있다(기준 50초, 확인 주기 60초).
+LOAD_SECONDS = 240
 CODE_REJECTED = "MATE_CODE_REJECTED"
 CHECK_CODE = f"""import json, sys
 from airflow.dag_processing.bundles.manager import DagBundlesManager
@@ -552,7 +556,7 @@ class Deployment:
         os.replace(temporary, link)
 
     def loaded(self, release, dags, since):
-        """runtime이 정상이고 그 릴리스의 모든 DAG를 since 이후에 새로 읽었을 때만 참이다."""
+        """runtime이 정상이고 since 이후에 읽은 DAG가 그 릴리스의 DAG와 정확히 같을 때만 참이다."""
         names = ",".join(f"'{item}'" for item in dags)
         return self.readiness() and self.sql(LOADED_SQL.format(names, release, since)) == str(
             len(dags)
@@ -568,7 +572,7 @@ class Deployment:
         self.select_code(release)
         since = time.time()
         self.docker("start", processor["Id"])
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + LOAD_SECONDS
         while not self.loaded(release, dags, since):
             if time.monotonic() >= deadline:
                 raise RuntimeError("DAG code was not loaded in time.")
@@ -797,7 +801,7 @@ class Deployment:
             self.select_code(release)
             since = time.time()
             self.compose("up", "-d", "--no-deps", "--pull", "never", *SERVICES)
-            deadline = time.monotonic() + 120
+            deadline = time.monotonic() + LOAD_SECONDS
             while not self.loaded(release, dags, since):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Runtime readiness failed; admission remains closed.")
