@@ -71,8 +71,22 @@ END $$;
 ACTIVE_DAGS_SQL = (
     "SELECT COALESCE(json_agg(dag_id ORDER BY dag_id), '[]') FROM public.dag WHERE NOT is_paused;"
 )
+POOL_SQL = "SELECT slots FROM public.slot_pool WHERE pool='nara_api';"
 DAG_ID = re.compile(r"[A-Za-z0-9_.-]{1,250}")
 DRAIN_SECONDS = 600
+OPEN_ATTEMPTS = 5
+CHECK_MIGRATIONS = (
+    "run",
+    "--rm",
+    "--no-deps",
+    "admin",
+    "db",
+    "check-migrations",
+    "--migration-wait-timeout",
+    "5",
+)
+# Airflow 3.2.1이 schema가 다를 때만 stderr에 쓰는 문구다. 접속 오류 같은 다른 실패에는 나오지 않는다.
+SCHEMA_OUTDATED = b"There are still unapplied migrations"
 GATE_SQL = """SELECT CASE WHEN count(*)=0 THEN '0'
 WHEN count(*)=2 AND count(*) FILTER (WHERE tgenabled='A' AND tgtype=31
 AND tgrelid IN ('public.dag_run'::regclass,'public.task_instance'::regclass)
@@ -93,6 +107,12 @@ def validate_image(value):
     if re.fullmatch(re.escape(REPOSITORY) + r"@sha256:[0-9a-f]{64}", value) is None:
         raise RuntimeError("Exactly one immutable Mate pipelines digest is required.")
     return value
+
+
+def runtime_content(info):
+    """실행 결과를 정하는 파일 layer와 실행 설정만 꺼낸다. 라벨은 commit마다 달라 비교하지 않는다."""
+    config = {key: value for key, value in info["Config"].items() if key != "Labels"}
+    return info["RootFS"]["Layers"], config
 
 
 def root_path(path, *, directory=False, private=False):
@@ -185,8 +205,11 @@ class Deployment:
         self.image = validate_image(image)
         self.env = environment | {"PIPELINES_IMAGE": image}
 
-    def docker(self, *args, stdin=None, timeout=120):
-        """stderr와 비밀 환경을 노출하지 않으며 고정 Docker socket만 사용한다."""
+    def docker(self, *args, stdin=None, timeout=120, negative=None):
+        """stderr와 비밀 환경을 노출하지 않으며 고정 Docker socket만 사용한다.
+
+        negative는 "아니오"라는 답을 뜻하는 stderr 문구다. 그 문구로 실패했을 때만 None을 돌려준다.
+        """
         try:
             result = subprocess.run(
                 [*DOCKER, *args],
@@ -201,10 +224,12 @@ class Deployment:
                 "Deployment command timed out or could not start; inspect state."
             ) from None
         if result.returncode:
+            if negative and negative in result.stderr:
+                return None
             raise RuntimeError("Deployment command failed; sensitive output suppressed.")
         return result.stdout
 
-    def compose(self, *args, timeout=120):
+    def compose(self, *args, timeout=120, negative=None):
         """암묵적 .env/project-directory/runner cwd 입력을 배제한 고정 Compose 호출이다."""
         return self.docker(
             "compose",
@@ -218,6 +243,7 @@ class Deployment:
             str(ROOT / "compose/pipelines.yaml"),
             *args,
             timeout=timeout,
+            negative=negative,
         )
 
     def sql(self, sql):
@@ -335,10 +361,25 @@ class Deployment:
                 )
             time.sleep(5)
 
+    def open_gate(self):
+        """gate를 연다. 떠 있는 scheduler의 조회와 교착되면 rollback되므로 닫힌 채일 때만 다시 시도한다."""
+        script = (ROOT / "airflow_runtime/open_admission.sql").read_text()
+        for remaining in reversed(range(OPEN_ATTEMPTS)):
+            try:
+                self.sql(script)
+                return
+            except RuntimeError:
+                # 일부만 열렸거나 알 수 없는 상태면 gate()가 바로 거절한다.
+                if not self.gate():
+                    return
+                if not remaining:
+                    raise
+            time.sleep(2)
+
     def release(self, dags, was_closed):
         """drain을 멈출 때 원래 admission을 먼저 복원한 뒤 배포가 멈춘 DAG만 다시 켠다."""
         if not was_closed and self.gate():
-            self.sql((ROOT / "airflow_runtime/open_admission.sql").read_text())
+            self.open_gate()
         if self.gate() != was_closed:
             raise RuntimeError("Could not restore admission state.")
         self.set_paused(dags, False)
@@ -410,14 +451,41 @@ class Deployment:
             )
             return (
                 self.sql("SELECT count(*) FROM public.import_error;") == "0"
-                and self.sql("SELECT slots FROM public.slot_pool WHERE pool='nara_api';") == "4"
+                and self.sql(POOL_SQL) == "4"
                 and int(self.sql("SELECT count(*) FROM public.dag;")) >= 10
             )
         except (RuntimeError, ValueError):
             return False
 
+    def unchanged(self, containers, previous, candidate):
+        """새 이미지의 내용과 Compose 설정이 지금 도는 것과 같고 runtime이 정상일 때만 참이다."""
+        if self.image == previous["image"]:
+            # 같은 digest를 다시 배포하는 것은 운영자가 재기동을 요청한 것이다.
+            return False
+        current = json.loads(self.docker("image", "inspect", previous["image"]))[0]
+        if runtime_content(current) != runtime_content(candidate):
+            return False
+        running = Deployment(previous["image"], self.env)
+        # 이미지 이름도 hash에 들어가므로 지금 도는 이미지로 계산한다. 비밀값 변경도 hash가 달라진다.
+        lines = running.compose("config", "--hash", "*").decode().splitlines()
+        hashes = dict(line.split() for line in lines)
+        return (
+            all(
+                containers[s]["Config"]["Labels"].get("com.docker.compose.config-hash") == hashes[s]
+                for s in SERVICES
+            )
+            and running.readiness()
+        )
+
+    def schema_current(self):
+        """새 이미지가 기대하는 schema와 지금 DB를 비교만 한다. 답을 얻지 못하면 서비스를 멈추기 전에 거절한다."""
+        if self.compose(*CHECK_MIGRATIONS, negative=SCHEMA_OUTDATED) is not None:
+            return True
+        self.containers()  # 확인용 컨테이너가 남았으면 뒤의 종료·복구가 막히므로 여기서 거절한다.
+        return False
+
     def run(self, credentials):
-        """검증→idle gate→안전 종료→백업→migration→readiness 순서를 지킨다."""
+        """검증→수집 중 준비→idle gate→안전 종료→필요할 때만 migration→readiness 순서를 지킨다."""
         record = STATE / "deployment.json"
         if record.exists():
             root_path(record, private=True)
@@ -484,6 +552,17 @@ class Deployment:
             raise RuntimeError("Unexpected metadata schema state.")
         if exists == "t" and previous is None:
             raise RuntimeError("Unmanaged metadata database; explicit adoption review required.")
+        if previous:
+            self.gate()  # 일부만 설치된 gate는 재시작을 건너뛰는 배포에서도 거절한다.
+            if self.unchanged(containers, previous, image):
+                # 기록과 컨테이너의 이미지가 같아야 하므로 deployment.json도 바꾸지 않는다.
+                print(
+                    "READY: runtime content is unchanged; running services and collection were kept."
+                )
+                return
+        # schema가 그대로면 오래 걸리는 백업을 수집이 도는 동안 끝낸다. 실패해도 멈춘 것이 없다.
+        # migration이 필요하면 복구 지점이 migration 직전이어야 하므로 서비스를 멈춘 뒤에 백업한다.
+        backup = self.backup() if exists == "t" and self.schema_current() else None
         was_closed = True
         paused = []
         state = {
@@ -522,7 +601,7 @@ class Deployment:
         atomic(record, state)
         try:
             self.stop_idle(containers)
-            state["backup"] = self.backup()
+            state["backup"] = backup or self.backup()
             if exists == "f":
                 password = credentials["database_password"].replace("'", "''")
                 self.sql(
@@ -531,32 +610,29 @@ class Deployment:
                     + "'; ALTER SCHEMA public OWNER TO mate_airflow; "
                     "GRANT CONNECT, TEMPORARY ON DATABASE mate_airflow TO mate_airflow;"
                 )
-            # From this point, never claim old-image rollback can undo schema changes.
-            state["phase"] = "migration-started"
-            atomic(record, state)
-            self.compose("run", "--rm", "--no-deps", "admin", "db", "migrate", timeout=600)
-            self.compose(
-                "run",
-                "--rm",
-                "--no-deps",
-                "admin",
-                "db",
-                "check-migrations",
-                "--migration-wait-timeout",
-                "5",
-            )
+            if backup is None:
+                # From this point, never claim old-image rollback can undo schema changes.
+                state["phase"] = "migration-started"
+                atomic(record, state)
+                self.compose("run", "--rm", "--no-deps", "admin", "db", "migrate", timeout=600)
+                self.compose(*CHECK_MIGRATIONS)
             self.close_gate()
-            self.compose(
-                "run",
-                "--rm",
-                "--no-deps",
-                "admin",
-                "pools",
-                "set",
-                "nara_api",
-                "4",
-                "Shared Nara OpenAPI request pool",
-            )
+            if self.sql(POOL_SQL) != "4":
+                self.compose(
+                    "run",
+                    "--rm",
+                    "--no-deps",
+                    "admin",
+                    "pools",
+                    "set",
+                    "nara_api",
+                    "4",
+                    "Shared Nara OpenAPI request pool",
+                )
+            if state["phase"] == "admission-closed":
+                # 여기부터 기존 컨테이너가 교체되므로 기존 컨테이너를 다시 켜는 복구를 할 수 없다.
+                state["phase"] = "runtime-starting"
+                atomic(record, state)
             self.compose("up", "-d", "--no-deps", "--pull", "never", *SERVICES)
             deadline = time.monotonic() + 120
             while not self.readiness():
@@ -574,7 +650,7 @@ class Deployment:
                 # 이 기록 이후 중단되면 gate가 열렸을 가능성이 있다. closed로 단정하지 않는다.
                 state["phase"] = "restoring-admission"
                 atomic(record, state)
-                self.sql((ROOT / "airflow_runtime/open_admission.sql").read_text())
+                self.open_gate()
                 if self.gate():
                     raise RuntimeError("Admission restoration failed.")
                 # gate를 연 뒤에만 다시 켠다. 닫힌 gate 아래 due DAG는 scheduler를 종료시킨다.
@@ -606,7 +682,7 @@ class Deployment:
                             raise RuntimeError("Old runtime did not become ready.")
                         time.sleep(3)
                     if not was_closed:
-                        self.sql((ROOT / "airflow_runtime/open_admission.sql").read_text())
+                        self.open_gate()
                     if self.gate() != was_closed:
                         raise RuntimeError("Could not restore admission state.")
                     self.set_paused(paused, False)
