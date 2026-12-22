@@ -90,12 +90,11 @@ CHECK_MIGRATIONS = (
 )
 # Airflow 3.2.1이 schema가 다를 때만 stderr에 쓰는 문구다. 접속 오류 같은 다른 실패에는 나오지 않는다.
 SCHEMA_OUTDATED = b"There are still unapplied migrations"
-# 새 코드를 한 번도 읽지 못한 DAG 수다. 없어진 DAG(is_stale)는 세지 않는다.
-UNLOADED_SQL = (
-    "SELECT count(*) FROM public.dag WHERE NOT is_stale AND bundle_version IS DISTINCT FROM '{}';"
-)
+# processor를 다시 켠 뒤 그 릴리스로 읽힌 DAG 수다. 이전에 읽은 기록이나 heartbeat는 증거로 보지 않는다.
+LOADED_SQL = """SELECT count(*) FROM public.dag WHERE dag_id IN ({}) AND NOT is_stale
+AND bundle_version='{}' AND last_parsed_time > to_timestamp({});"""
 CODE_REJECTED = "MATE_CODE_REJECTED"
-CHECK_CODE = f"""import sys
+CHECK_CODE = f"""import json, sys
 from airflow.dag_processing.bundles.manager import DagBundlesManager
 from airflow.dag_processing.dagbag import BundleDagBag
 bundle = DagBundlesManager().get_bundle("dags-folder", version=sys.argv[1])
@@ -103,6 +102,8 @@ bundle.initialize()
 bag = BundleDagBag(dag_folder=str(bundle.path), bundle_path=bundle.path, bundle_name=bundle.name)
 if bag.import_errors or len(bag.dags) < 10:
     sys.exit("{CODE_REJECTED}")
+print()
+print(json.dumps(sorted(bag.dags)))
 """
 GATE_SQL = """SELECT CASE WHEN count(*)=0 THEN '0'
 WHEN count(*)=2 AND count(*) FILTER (WHERE tgenabled='A' AND tgtype=31
@@ -134,6 +135,16 @@ def runtime_content(info):
     *layers, code = info["RootFS"]["Layers"]
     config = {key: value for key, value in info["Config"].items() if key != "Labels"}
     return (layers, config), code.removeprefix("sha256:")[:12]
+
+
+def dag_ids(text):
+    """JSON 목록이 SQL에 그대로 넣어도 되는 DAG id로만 이루어졌는지 확인한다."""
+    value = json.loads(text)
+    if not isinstance(value, list) or any(
+        not isinstance(item, str) or DAG_ID.fullmatch(item) is None for item in value
+    ):
+        raise RuntimeError("Unexpected DAG identifier; manual inspection required.")
+    return value
 
 
 def root_path(path, *, directory=False, private=False):
@@ -339,12 +350,7 @@ class Deployment:
 
     def active_dags(self):
         """배포가 잠시 멈출 DAG id를 검증한다. 배포 뒤에는 정확히 이 DAG만 다시 켠다."""
-        value = json.loads(self.sql(ACTIVE_DAGS_SQL))
-        if not isinstance(value, list) or any(
-            not isinstance(item, str) or DAG_ID.fullmatch(item) is None for item in value
-        ):
-            raise RuntimeError("Unexpected DAG identifier; manual inspection required.")
-        return value
+        return dag_ids(self.sql(ACTIVE_DAGS_SQL))
 
     def set_paused(self, dags, paused):
         """DAG pause만 바꾼다. 멈춘 DagRun과 task 기록은 그대로 두어 다시 켜면 이어진다."""
@@ -484,9 +490,13 @@ class Deployment:
             return False
 
     def publish_code(self, release):
-        """승인된 이미지의 수집 코드를 릴리스 폴더로 꺼내고 오류 없이 읽히는지 본다. 도는 수집에는 영향이 없다."""
+        """승인된 이미지의 수집 코드를 릴리스 폴더로 꺼내고 오류 없이 읽히는지 본다. 도는 수집에는 영향이 없다.
+
+        배포 뒤 모두 읽혔는지 확인할 수 있게 그 릴리스의 DAG id 목록을 돌려준다.
+        """
         releases = STATE / "releases"
         releases.mkdir(exist_ok=True)
+        root_path(releases, directory=True)
         releases.chmod(0o755)
         if not (releases / release).exists():
             archive = self.docker(
@@ -526,13 +536,12 @@ class Deployment:
             finally:
                 shutil.rmtree(temporary, ignore_errors=True)
         command = ("run", "--rm", "-T", "--no-deps", "--entrypoint", "python", "admin", "-")
-        if (
-            self.compose(
-                *command, release, stdin=CHECK_CODE.encode(), negative=CODE_REJECTED.encode()
-            )
-            is None
-        ):
+        output = self.compose(
+            *command, release, stdin=CHECK_CODE.encode(), negative=CODE_REJECTED.encode()
+        )
+        if output is None:
             raise RuntimeError("New DAG code does not load; running services were kept.")
+        return dag_ids(output.decode().splitlines()[-1])
 
     def select_code(self, release):
         """새 실행이 쓸 릴리스를 한 번에 바꾼다. 이미 시작한 실행은 Airflow에 기록된 릴리스를 계속 쓴다."""
@@ -542,7 +551,14 @@ class Deployment:
         temporary.symlink_to(release)
         os.replace(temporary, link)
 
-    def load_code(self, release):
+    def loaded(self, release, dags, since):
+        """runtime이 정상이고 그 릴리스의 모든 DAG를 since 이후에 새로 읽었을 때만 참이다."""
+        names = ",".join(f"'{item}'" for item in dags)
+        return self.readiness() and self.sql(LOADED_SQL.format(names, release, since)) == str(
+            len(dags)
+        )
+
+    def load_code(self, release, dags):
         """DAG 파일을 읽는 processor만 다시 켜고 모든 DAG가 그 릴리스로 읽힐 때까지 기다린다.
 
         processor를 멈춘 채 링크를 바꿔야 옛 파일을 읽던 결과가 새 릴리스로 기록되지 않는다.
@@ -550,27 +566,30 @@ class Deployment:
         processor = self.containers()["processor"]
         self.stop_idle({"processor": processor})
         self.select_code(release)
+        since = time.time()
         self.docker("start", processor["Id"])
         deadline = time.monotonic() + 120
-        while not (self.readiness() and self.sql(UNLOADED_SQL.format(release)) == "0"):
+        while not self.loaded(release, dags, since):
             if time.monotonic() >= deadline:
                 raise RuntimeError("DAG code was not loaded in time.")
             time.sleep(3)
 
-    def switch_code(self, running, previous, release):
+    def switch_code(self, running, previous, release, dags):
         """scheduler와 수집을 그대로 둔 채 코드만 바꾼다. 읽지 못하면 이전 릴리스로 되돌린다."""
         record = STATE / "deployment.json"
         state = previous | {
             "code_image": self.image,
             "release": release,
+            "dags": dags,
             "previous_release": previous["release"],
         }
-        atomic(record, state | {"phase": "code-switching"})
+        # 중간에 끊기면 운영자가 되돌린 뒤 restore를 그대로 다시 기록으로 쓴다.
+        atomic(record, state | {"phase": "code-switching", "restore": previous})
         try:
-            running.load_code(release)
+            running.load_code(release, dags)
         except Exception:
             try:
-                running.load_code(previous["release"])
+                running.load_code(previous["release"], previous["dags"])
                 atomic(record, previous)
             except Exception:
                 raise RuntimeError(
@@ -585,7 +604,8 @@ class Deployment:
     def same_runtime(self, containers, previous, content):
         """코드를 뺀 이미지와 Compose 설정이 지금 도는 것과 같고 runtime이 정상이면 그 runtime을 돌려준다."""
         if self.image == previous.get("code_image") or "release" not in previous:
-            # 같은 digest를 다시 배포하는 것은 운영자가 재기동을 요청한 것이다.
+            # 마지막으로 배포한 digest(code_image)를 다시 배포하는 것은 운영자가 재기동을 요청한 것이다.
+            # 떠 있는 컨테이너의 digest(image)가 그것과 다르면, 그 배포는 코드를 되돌리는 요청이다.
             return None
         current = json.loads(self.docker("image", "inspect", previous["image"]))[0]
         if runtime_content(current)[0] != content:
@@ -659,6 +679,15 @@ class Deployment:
             != "3.2.1"
         ):
             raise RuntimeError("Airflow upgrades require a separately reviewed migration plan.")
+        content, release = runtime_content(image)
+        if previous is None:
+            # DB를 만들기 전에 검사해야 거절된 뒤 고친 이미지로 첫 설치를 다시 할 수 있다.
+            try:
+                dags = self.publish_code(release)
+            except Exception:
+                # 검사용 컨테이너가 만든 network도 남으면 다음 첫 설치를 막는다. 위에서 없던 것을 확인했다.
+                self.compose("down")
+                raise
         if "metadata" in containers:
             # 구성 drift를 이유로 사용 중인 DB를 재생성하면 진행 task가 손상될 수 있다.
             metadata = containers["metadata"]
@@ -675,7 +704,6 @@ class Deployment:
             raise RuntimeError("Unexpected metadata schema state.")
         if exists == "t" and previous is None:
             raise RuntimeError("Unmanaged metadata database; explicit adoption review required.")
-        content, release = runtime_content(image)
         if previous:
             self.gate()  # 일부만 설치된 gate는 재시작을 건너뛰는 배포에서도 거절한다.
             running = self.same_runtime(containers, previous, content)
@@ -685,12 +713,11 @@ class Deployment:
                     "READY: runtime content is unchanged; running services and collection were kept."
                 )
                 return
+            dags = self.publish_code(release)
             if running:
-                self.publish_code(release)
-                self.switch_code(running, previous, release)
+                self.switch_code(running, previous, release, dags)
                 print("READY: DAG code was switched; scheduler and collection were kept.")
                 return
-        self.publish_code(release)
         # schema가 그대로면 오래 걸리는 백업을 수집이 도는 동안 끝낸다. 실패해도 멈춘 것이 없다.
         # migration이 필요하면 복구 지점이 migration 직전이어야 하므로 서비스를 멈춘 뒤에 백업한다.
         backup = self.backup() if exists == "t" and self.schema_current() else None
@@ -701,6 +728,7 @@ class Deployment:
             "previous_image": previous["image"] if previous else None,
             "code_image": self.image,
             "release": release,
+            "dags": dags,
             "phase": "admission-closed",
             "was_closed": was_closed,
         }
@@ -767,9 +795,10 @@ class Deployment:
                 state["phase"] = "runtime-starting"
                 atomic(record, state)
             self.select_code(release)
+            since = time.time()
             self.compose("up", "-d", "--no-deps", "--pull", "never", *SERVICES)
             deadline = time.monotonic() + 120
-            while not self.readiness():
+            while not self.loaded(release, dags, since):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Runtime readiness failed; admission remains closed.")
                 time.sleep(3)

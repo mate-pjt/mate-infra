@@ -390,6 +390,9 @@ class SyntheticDeployment(deploy.Deployment):
         self.old_ready = True
         self.code_rejected = False
         self.unloadable = set()
+        self.code_dags = [f"dag-{i}" for i in range(11)]
+        self.registered = len(self.code_dags)
+        self.loaded_since = []
         # 마지막 layer가 수집 코드다. 기본은 실행 환경과 코드가 모두 바뀐 배포다.
         self.contents = {
             self.current_image: {
@@ -466,7 +469,10 @@ class SyntheticDeployment(deploy.Deployment):
         if value == deploy.POOL_SQL:
             return self.pool_slots
         if "bundle_version" in value:
-            return "1" if self.current_release() in self.unloadable else "0"
+            assert f"bundle_version='{self.current_release()}'" in value
+            assert all(f"'{dag}'" in value for dag in self.code_dags)
+            self.loaded_since.append(float(re.search(r"to_timestamp\((.+?)\)", value)[1]))
+            return "0" if self.current_release() in self.unloadable else str(self.registered)
         if "CREATE TRIGGER" in value:
             self.events.append(("close",))
             self.closed = True
@@ -508,7 +514,7 @@ class SyntheticDeployment(deploy.Deployment):
         if "--entrypoint" in args:
             assert (deploy.STATE / "releases" / args[-1] / "dag.py").exists()
             assert kwargs["stdin"] == deploy.CHECK_CODE.encode()
-            return None if self.code_rejected else b""
+            return None if self.code_rejected else f"log\n{json.dumps(self.code_dags)}\n".encode()
         if args[0] == "config":
             return "".join(f"{s} {value}\n" for s, value in self.file_hashes.items()).encode()
         if args[0] == "up":
@@ -536,6 +542,7 @@ def synthetic_deployment(tmp_path, monkeypatch):
             "image": deployment.current_image,
             "code_image": deployment.current_image,
             "release": "old",
+            "dags": deployment.code_dags,
             "admission_closed": False,
         },
     )
@@ -741,13 +748,55 @@ def test_code_that_is_not_picked_up_returns_to_previous_release(code_only_deploy
     assert not RESTARTS & set(deployment.events)
 
 
+@pytest.mark.parametrize("code_only", [True, False])
+def test_unregistered_new_dag_never_counts_as_loaded(code_only_deployment, code_only):
+    """기존 DAG만 읽히고 새 DAG가 빠졌거나 아직 읽는 중이면 수집을 새 코드로 넘기지 않는다."""
+    deployment, directory = code_only_deployment
+    if not code_only:
+        deployment.contents[IMAGE]["RootFS"] = {"Layers": ["base2", "new"]}
+    deployment.registered -= 1
+    with pytest.raises(RuntimeError):
+        deployment.run(secrets())
+    phase = json.loads((directory / "deployment.json").read_text())["phase"]
+    assert phase == ("code-switching" if code_only else "runtime-starting")
+    assert code_only or (deployment.closed and ("unpause",) not in deployment.events)
+
+
+def test_restoration_requires_parsing_after_its_own_restart(code_only_deployment, monkeypatch):
+    """되돌릴 때 이전 릴리스의 옛 기록을 성공으로 보지 않도록 다시 켠 시각을 새로 잡는다."""
+    deployment, _ = code_only_deployment
+    clock = iter([1000.5, 2000.5])
+    monkeypatch.setattr(deploy.time, "time", lambda: next(clock))
+    deployment.unloadable = {"new"}
+    with pytest.raises(RuntimeError, match="previous code restored"):
+        deployment.run(secrets())
+    assert (deployment.loaded_since[0], deployment.loaded_since[-1]) == (1000.5, 2000.5)
+
+
+def test_rejected_first_install_leaves_nothing_that_blocks_the_next(
+    synthetic_deployment, monkeypatch
+):
+    deployment, directory = synthetic_deployment
+    (directory / "deployment.json").unlink()
+    monkeypatch.setattr(deployment, "containers", lambda: {})
+    monkeypatch.setattr(deployment, "refuse_unmanaged_storage", lambda: None)
+    deployment.code_rejected = True
+    with pytest.raises(RuntimeError, match="does not load"):
+        deployment.run(secrets())
+    assert ("down",) in deployment.events
+    assert not any(event[0] == "up" for event in deployment.events)
+    assert not (directory / "deployment.json").exists()
+
+
 def test_failed_code_restoration_blocks_the_next_deployment(code_only_deployment):
     deployment, directory = code_only_deployment
+    before = json.loads((directory / "deployment.json").read_text())
     deployment.unloadable = {"new", "old"}
     with pytest.raises(RuntimeError, match="restoration failed"):
         deployment.run(secrets())
     record = json.loads((directory / "deployment.json").read_text())
     assert record["phase"] == "code-switching" and record["previous_release"] == "old"
+    assert record["restore"] == before
     with pytest.raises(RuntimeError, match="operator recovery"):
         deployment.run(secrets())
 
