@@ -740,16 +740,29 @@ def test_idle_query_cut_off_by_the_wait_budget_defers_instead_of_failing(scenari
     assert p.journal.read()["phase"] == "deferred-busy"
 
 
-def test_idle_query_failure_within_the_wait_budget_still_stops_the_deploy(scenario):
-    """대기 시간이 남았는데 조회가 실패하면 원인을 모르므로 지금처럼 멈추고 기록을 남긴다."""
+def test_idle_query_timeout_with_wait_budget_left_still_stops_the_deploy(scenario, monkeypatch):
+    """대기 시간이 남았는데 조회가 15초를 넘기면 원인을 모르므로 지금처럼 멈추고 기록을 남긴다."""
     p, gate, _, args = scenario
+    clock = [0.0]
+    monkeypatch.setattr(m.time, "monotonic", lambda: clock[0])
+    production_command = m.Production.command.__get__(p)
+
+    def run(*command, timeout, **kwargs):
+        clock[0] += timeout
+        raise m.subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(m.subprocess, "run", run)
 
     def busy():
-        raise RuntimeError("Prod command failed; sensitive output suppressed.")
+        clock[0] = 100
+        production_command("exec", "metadata", "psql", timeout=15)
 
     gate.busy = busy
-    with pytest.raises(RuntimeError, match="Prod command failed"):
+    monkeypatch.setattr(deploy, "wait_until", lambda predicate, timeout: predicate())
+    with pytest.raises(RuntimeError, match="Command outcome unknown") as failure:
         p.maintenance(*args)
+    assert not isinstance(failure.value, m.StageExpired)
+    assert clock[0] == 115
     assert p.journal.read()["phase"] == "waiting-idle"
 
 
