@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import tarfile
 import time
@@ -370,6 +371,35 @@ def test_readiness_uses_all_three_health_states():
     assert "/api/v2/monitor/health" in source
 
 
+def loaded_count(query, rows):
+    """배포가 쓰는 SQL 문장을 그대로 실행한다. 조건이 빠지면 이 값을 쓰는 테스트가 실패한다."""
+    with sqlite3.connect(":memory:") as database:
+        database.create_function("to_timestamp", 1, float)
+        database.execute("ATTACH ':memory:' AS public")
+        database.execute(
+            "CREATE TABLE public.dag (dag_id, bundle_version, is_stale, last_parsed_time)"
+        )
+        database.executemany("INSERT INTO public.dag VALUES (?, ?, ?, ?)", rows)
+        return str(database.execute(query).fetchone()[0])
+
+
+@pytest.mark.parametrize(
+    "second, expected",
+    [
+        (("b", "new", False, 101), "2"),
+        (("b", "old", False, 101), "1"),  # 이전 릴리스로 읽혔다.
+        (("b", None, False, 101), "1"),
+        (("b", "new", False, 99), "1"),  # processor를 다시 켜기 전의 기록이다.
+        (("b", "new", True, 101), "1"),
+        (("removed", "old", False, 99), "0"),  # 삭제했는데 아직 켜져 있다.
+        (("removed", "old", True, 99), "1"),
+    ],
+)
+def test_loaded_sql_counts_only_fresh_dags_and_subtracts_leftovers(second, expected):
+    query = deploy.LOADED_SQL.format("'a','b'", "new", 100)
+    assert loaded_count(query, [("a", "new", False, 101), second]) == expected
+
+
 class SyntheticDeployment(deploy.Deployment):
     """실제 외부 명령 없이 배포 순서/영속 실패 경계를 검사하는 상태 모델."""
 
@@ -473,11 +503,13 @@ class SyntheticDeployment(deploy.Deployment):
             assert f"bundle_version='{self.current_release()}'" in value
             assert all(f"'{dag}'" in value for dag in self.code_dags)
             self.loaded_since.append(float(re.search(r"to_timestamp\((.+?)\)", value)[1]))
-            return (
-                "0"
-                if self.current_release() in self.unloadable
-                else str(self.registered - self.leftovers)
+            release = (
+                "other" if self.current_release() in self.unloadable else self.current_release()
             )
+            parsed = self.loaded_since[-1] + 1
+            rows = [(dag, release, False, parsed) for dag in self.code_dags[: self.registered]]
+            rows += [(f"removed-{i}", "old", False, parsed) for i in range(self.leftovers)]
+            return loaded_count(value, rows)
         if "CREATE TRIGGER" in value:
             self.events.append(("close",))
             self.closed = True
