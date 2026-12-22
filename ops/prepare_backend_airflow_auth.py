@@ -160,6 +160,14 @@ def safe_runtime_mounts(mounts):
             if mount["Type"] != "bind" or mount["Source"] != "/var/lib/mate-pipelines/logs":
                 return False
             logs = True
+        elif destination == "/opt/mate/releases":
+            # 배포가 승인된 이미지에서 꺼낸 수집 코드다. 이 도구는 이미지 안의 코드만 실행한다.
+            if (
+                mount["Type"] != "bind"
+                or mount["Source"] != "/var/lib/mate-pipelines/releases"
+                or mount["RW"]
+            ):
+                return False
         elif destination not in {"/tmp", "/opt/airflow"} or mount["Type"] != "tmpfs":
             return False
     return logs

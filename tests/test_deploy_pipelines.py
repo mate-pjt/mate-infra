@@ -1,10 +1,12 @@
 """고정 배포 경계와 일회성 PostgreSQL admission gate를 검증한다."""
 
 import base64
+import io
 import json
 import os
 import re
 import subprocess
+import tarfile
 import time
 import uuid
 from pathlib import Path
@@ -386,13 +388,15 @@ class SyntheticDeployment(deploy.Deployment):
         self.gate_state = None
         self.pool_slots = "4"
         self.old_ready = True
-        # 이미지 내용은 layer와 라벨 뺀 설정으로 비교한다. 기본은 코드가 바뀐 배포다.
+        self.code_rejected = False
+        self.unloadable = set()
+        # 마지막 layer가 수집 코드다. 기본은 실행 환경과 코드가 모두 바뀐 배포다.
         self.contents = {
             self.current_image: {
                 "RootFS": {"Layers": ["base", "old"]},
                 "Config": {"User": "50000"},
             },
-            image: {"RootFS": {"Layers": ["base", "new"]}, "Config": {"User": "50000"}},
+            image: {"RootFS": {"Layers": ["base2", "new"]}, "Config": {"User": "50000"}},
         }
         self.file_hashes = {s: f"hash-{s}" for s in deploy.SERVICES}
         # 운영과 같이 일부 DAG만 켜져 있고, 끝나지 않은 DagRun은 멈춘 채 남을 수 있다.
@@ -424,9 +428,18 @@ class SyntheticDeployment(deploy.Deployment):
         if args[:2] == ("image", "inspect"):
             info = {"Architecture": "amd64", "Os": "linux"} | self.contents[args[2]]
             return json.dumps([info]).encode()
+        if "tar" in args:
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode="w") as archive:
+                for name in ("./dag.py", "./mate_pipelines/__init__.py"):
+                    archive.addfile(tarfile.TarInfo(name), io.BytesIO())
+            return stream.getvalue()
         if args[0] == "run":
             return b"3.2.1\n"
         return b""
+
+    def current_release(self):
+        return os.readlink(deploy.STATE / "releases/current")
 
     def sql(self, value):
         if value == deploy.GATE_SQL:
@@ -452,6 +465,8 @@ class SyntheticDeployment(deploy.Deployment):
             return "t"
         if value == deploy.POOL_SQL:
             return self.pool_slots
+        if "bundle_version" in value:
+            return "1" if self.current_release() in self.unloadable else "0"
         if "CREATE TRIGGER" in value:
             self.events.append(("close",))
             self.closed = True
@@ -464,6 +479,9 @@ class SyntheticDeployment(deploy.Deployment):
         return "0"
 
     def stop_idle(self, containers):
+        if set(containers) == {"processor"}:
+            self.events.append(("stop-processor",))
+            return
         assert self.closed and not self.busy
         self.events.append(("stop",))
 
@@ -487,9 +505,14 @@ class SyntheticDeployment(deploy.Deployment):
             self.schema_outdated = False  # 다음 확인은 migrate 뒤에 온다.
             self.leftover = self.fail_at == "leftover"
             return None
+        if "--entrypoint" in args:
+            assert (deploy.STATE / "releases" / args[-1] / "dag.py").exists()
+            assert kwargs["stdin"] == deploy.CHECK_CODE.encode()
+            return None if self.code_rejected else b""
         if args[0] == "config":
             return "".join(f"{s} {value}\n" for s, value in self.file_hashes.items()).encode()
         if args[0] == "up":
+            assert self.current_release() == deploy.runtime_content(self.contents[self.image])[1]
             if self.fail_at == "up":
                 raise RuntimeError("fixture")
             self.current_image = self.image
@@ -508,8 +531,17 @@ def synthetic_deployment(tmp_path, monkeypatch):
     deployment = SyntheticDeployment()
     deploy.atomic(
         tmp_path / "deployment.json",
-        {"phase": "ready", "image": deployment.current_image, "admission_closed": False},
+        {
+            "phase": "ready",
+            "image": deployment.current_image,
+            "code_image": deployment.current_image,
+            "release": "old",
+            "admission_closed": False,
+        },
     )
+    (tmp_path / "releases/old").mkdir(parents=True)
+    (tmp_path / "releases/old/dag.py").touch()
+    (tmp_path / "releases/current").symlink_to("old")
     return deployment, tmp_path
 
 
@@ -526,6 +558,8 @@ def test_unchanged_schema_prepares_before_pause_and_only_restarts_inside(synthet
     window = events[events.index(("pause",)) : events.index(("unpause",))]
     assert ("stop",) in window and any(event[0] == "up" for event in window)
     assert not any(event[0] == "run" for event in window)
+    # 새 코드도 멈추기 전에 꺼내고 검사한다.
+    assert any("--entrypoint" in event for event in events[: events.index(("pause",))])
     assert events.count(("backup",)) == 1 and MIGRATE not in events
     record = json.loads((directory / "deployment.json").read_text())
     assert record["phase"] == "ready" and record["image"] == IMAGE
@@ -597,7 +631,7 @@ def test_only_identical_healthy_runtime_is_kept_without_restart(
     # 문서만 바뀐 commit의 이미지: 내용은 같고 commit 라벨만 다르다.
     deployment.contents[IMAGE] = same | {"Config": same["Config"] | {"Labels": {"revision": "x"}}}
     if difference == "layer":
-        deployment.contents[IMAGE]["RootFS"] = {"Layers": ["base", "new"]}
+        deployment.contents[IMAGE]["RootFS"] = {"Layers": ["base2", "old"]}
     elif difference == "config":
         deployment.contents[IMAGE]["Config"]["User"] = "0"
     elif difference == "compose":
@@ -628,6 +662,103 @@ def test_only_identical_healthy_runtime_is_kept_without_restart(
     if difference is None:
         assert before == (directory / "deployment.json").read_bytes()
         assert not {("pause",), ("backup",), ("stop",)} & set(deployment.events)
+
+
+@pytest.fixture
+def code_only_deployment(synthetic_deployment, monkeypatch):
+    """실행 환경은 그대로이고 수집 코드 layer만 바뀐 배포다."""
+    deployment, directory = synthetic_deployment
+    deployment.contents[IMAGE] = {
+        "RootFS": {"Layers": ["base", "new"]},
+        "Config": {"User": "50000", "Labels": {"revision": "x"}},
+    }
+    monkeypatch.setattr(deploy, "Deployment", lambda image, environment: deployment)
+    ticks = iter(range(0, 10_000, 60))
+    monkeypatch.setattr(deploy.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(deploy.time, "sleep", lambda seconds: None)
+    return deployment, directory
+
+
+RESTARTS = {("pause",), ("close",), ("stop",), ("backup",)}
+
+
+def test_code_only_change_reloads_only_the_processor(code_only_deployment):
+    deployment, directory = code_only_deployment
+    running = deployment.current_image
+    deployment.run(secrets())
+    assert not RESTARTS & set(deployment.events)
+    assert not any(event[0] == "up" for event in deployment.events)
+    assert [e for e in deployment.events if e[0] in {"stop-processor", "start"}] == [
+        ("stop-processor",),
+        ("start", "processor"),
+    ]
+    assert deployment.current_release() == "new"
+    # 도는 실행이 계속 읽는 이전 릴리스는 남긴다.
+    assert (directory / "releases/old/dag.py").exists()
+    assert (directory / "releases/new/mate_pipelines/__init__.py").stat().st_mode & 0o777 == 0o644
+    assert (directory / "releases/new").stat().st_mode & 0o777 == 0o755
+    record = json.loads((directory / "deployment.json").read_text())
+    assert record["phase"] == "ready" and record["image"] == running
+    assert (record["release"], record["code_image"]) == ("new", IMAGE)
+
+
+def test_code_can_return_to_the_running_image_without_restart(code_only_deployment):
+    deployment, directory = code_only_deployment
+    running = deployment.current_image
+    deployment.run(secrets())
+    deployment.image = running
+    deployment.events.clear()
+    deployment.run(secrets())
+    assert not RESTARTS & set(deployment.events) and deployment.current_release() == "old"
+    # 같은 digest를 한 번 더 배포하면 재기동 요청이다.
+    deployment.run(secrets())
+    assert ("stop",) in deployment.events
+
+
+@pytest.mark.parametrize("code_only", [True, False])
+def test_code_that_does_not_load_changes_nothing(code_only_deployment, code_only):
+    deployment, directory = code_only_deployment
+    if not code_only:
+        deployment.contents[IMAGE]["RootFS"] = {"Layers": ["base2", "new"]}
+    before = (directory / "deployment.json").read_bytes()
+    deployment.code_rejected = True
+    with pytest.raises(RuntimeError, match="does not load"):
+        deployment.run(secrets())
+    assert before == (directory / "deployment.json").read_bytes()
+    assert deployment.current_release() == "old"
+    assert not (RESTARTS | {("stop-processor",)}) & set(deployment.events)
+
+
+def test_code_that_is_not_picked_up_returns_to_previous_release(code_only_deployment):
+    deployment, directory = code_only_deployment
+    before = (directory / "deployment.json").read_bytes()
+    deployment.unloadable = {"new"}
+    with pytest.raises(RuntimeError, match="previous code restored"):
+        deployment.run(secrets())
+    assert before == (directory / "deployment.json").read_bytes()
+    assert deployment.current_release() == "old"
+    assert deployment.events.count(("start", "processor")) == 2
+    assert not RESTARTS & set(deployment.events)
+
+
+def test_failed_code_restoration_blocks_the_next_deployment(code_only_deployment):
+    deployment, directory = code_only_deployment
+    deployment.unloadable = {"new", "old"}
+    with pytest.raises(RuntimeError, match="restoration failed"):
+        deployment.run(secrets())
+    record = json.loads((directory / "deployment.json").read_text())
+    assert record["phase"] == "code-switching" and record["previous_release"] == "old"
+    with pytest.raises(RuntimeError, match="operator recovery"):
+        deployment.run(secrets())
+
+
+def test_first_release_based_deployment_restarts_once(code_only_deployment):
+    deployment, directory = code_only_deployment
+    record = {"phase": "ready", "image": deployment.current_image, "admission_closed": False}
+    deploy.atomic(directory / "deployment.json", record)
+    deployment.run(secrets())
+    assert ("stop",) in deployment.events and deployment.current_release() == "new"
+    assert json.loads((directory / "deployment.json").read_text())["release"] == "new"
 
 
 @pytest.mark.parametrize("problem", ["partial-gate", "unhealthy-metadata"])
