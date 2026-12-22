@@ -74,6 +74,7 @@ ACTIVE_DAGS_SQL = (
 POOL_SQL = "SELECT slots FROM public.slot_pool WHERE pool='nara_api';"
 DAG_ID = re.compile(r"[A-Za-z0-9_.-]{1,250}")
 DRAIN_SECONDS = 600
+OPEN_ATTEMPTS = 5
 CHECK_MIGRATIONS = (
     "run",
     "--rm",
@@ -360,10 +361,25 @@ class Deployment:
                 )
             time.sleep(5)
 
+    def open_gate(self):
+        """gate를 연다. 떠 있는 scheduler의 조회와 교착되면 rollback되므로 닫힌 채일 때만 다시 시도한다."""
+        script = (ROOT / "airflow_runtime/open_admission.sql").read_text()
+        for remaining in reversed(range(OPEN_ATTEMPTS)):
+            try:
+                self.sql(script)
+                return
+            except RuntimeError:
+                # 일부만 열렸거나 알 수 없는 상태면 gate()가 바로 거절한다.
+                if not self.gate():
+                    return
+                if not remaining:
+                    raise
+            time.sleep(2)
+
     def release(self, dags, was_closed):
         """drain을 멈출 때 원래 admission을 먼저 복원한 뒤 배포가 멈춘 DAG만 다시 켠다."""
         if not was_closed and self.gate():
-            self.sql((ROOT / "airflow_runtime/open_admission.sql").read_text())
+            self.open_gate()
         if self.gate() != was_closed:
             raise RuntimeError("Could not restore admission state.")
         self.set_paused(dags, False)
@@ -634,7 +650,7 @@ class Deployment:
                 # 이 기록 이후 중단되면 gate가 열렸을 가능성이 있다. closed로 단정하지 않는다.
                 state["phase"] = "restoring-admission"
                 atomic(record, state)
-                self.sql((ROOT / "airflow_runtime/open_admission.sql").read_text())
+                self.open_gate()
                 if self.gate():
                     raise RuntimeError("Admission restoration failed.")
                 # gate를 연 뒤에만 다시 켠다. 닫힌 gate 아래 due DAG는 scheduler를 종료시킨다.
@@ -666,7 +682,7 @@ class Deployment:
                             raise RuntimeError("Old runtime did not become ready.")
                         time.sleep(3)
                     if not was_closed:
-                        self.sql((ROOT / "airflow_runtime/open_admission.sql").read_text())
+                        self.open_gate()
                     if self.gate() != was_closed:
                         raise RuntimeError("Could not restore admission state.")
                     self.set_paused(paused, False)

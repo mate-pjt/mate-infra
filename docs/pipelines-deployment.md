@@ -161,6 +161,7 @@ DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하�
     모든 DAG가 paused이므로 닫힌 gate 아래 due DAG가 scheduler를 종료시키는 문제가 생기지 않는다.
 11. 이미지 일치, API 응답의 metadata/scheduler/processor heartbeat, import 오류 0, DAG 등록과 pool을 확인한다.
     기존에 열려 있었던 admission만 복원하고, **gate를 연 뒤에** 배포가 pause한 DAG만 다시 켠다.
+    gate를 여는 순간 scheduler의 조회와 교착되면 트랜잭션이 rollback된다. gate가 닫힌 채일 때만 최대 5번 시도한다.
     운영자가 원래 pause해 둔 DAG는 건드리지 않는다. 멈췄던 DagRun은 이 시점부터 이어서 실행된다.
 
 거절·실패 사유는 이 도구가 고정 문구로 만든 `RuntimeError`만 출력한다(`Reason: ...`).

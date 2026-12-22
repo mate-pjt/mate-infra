@@ -381,6 +381,7 @@ class SyntheticDeployment(deploy.Deployment):
         self.schema_outdated = False
         self.check_error = None
         self.leftover = False
+        self.deadlocks = 0
         self.metadata_health = "healthy"
         self.gate_state = None
         self.pool_slots = "4"
@@ -455,6 +456,9 @@ class SyntheticDeployment(deploy.Deployment):
             self.events.append(("close",))
             self.closed = True
         elif "DROP TRIGGER" in value:
+            if self.deadlocks:
+                self.deadlocks -= 1  # 교착되면 트랜잭션이 rollback되어 gate는 닫힌 채다.
+                raise RuntimeError("fixture")
             self.events.append(("open",))
             self.closed = False
         return "0"
@@ -755,6 +759,49 @@ def test_backup_failure_restores_old_gate_only_after_verified_old_health(
     assert (
         json.loads((directory / "deployment.json").read_text())["image"] == deployment.current_image
     )
+
+
+def test_deadlock_while_opening_gate_is_retried_until_collection_resumes(
+    synthetic_deployment, monkeypatch
+):
+    deployment, directory = synthetic_deployment
+    monkeypatch.setattr(deploy.time, "sleep", lambda seconds: None)
+    deployment.deadlocks = deploy.OPEN_ATTEMPTS - 1
+    deployment.run(secrets())
+    assert not deployment.closed and not deployment.paused
+    assert json.loads((directory / "deployment.json").read_text())["phase"] == "ready"
+
+
+def test_gate_that_never_opens_keeps_dags_paused_and_recorded(synthetic_deployment, monkeypatch):
+    deployment, directory = synthetic_deployment
+    monkeypatch.setattr(deploy.time, "sleep", lambda seconds: None)
+    deployment.deadlocks = deploy.OPEN_ATTEMPTS
+    with pytest.raises(RuntimeError, match="admission/state finalization"):
+        deployment.run(secrets())
+    assert deployment.closed and ("unpause",) not in deployment.events
+    record = json.loads((directory / "deployment.json").read_text())
+    assert record["phase"] == "restoring-admission" and record["paused_dags"]
+
+
+@pytest.mark.parametrize("state,opened", [("0", True), ("unknown", False)])
+def test_failed_open_trusts_only_the_observed_gate(monkeypatch, state, opened):
+    deployment = deploy.Deployment(IMAGE, {})
+    calls = []
+
+    def sql(value):
+        if value == deploy.GATE_SQL:
+            return state
+        calls.append(value)
+        raise RuntimeError("fixture")
+
+    deployment.sql = sql
+    monkeypatch.setattr(deploy, "ROOT", ROOT / "ops")
+    if opened:
+        deployment.open_gate()
+    else:
+        with pytest.raises(RuntimeError, match="Partial/unknown"):
+            deployment.open_gate()
+    assert len(calls) == 1
 
 
 def test_existing_closed_admission_is_not_implicitly_activated(synthetic_deployment):
