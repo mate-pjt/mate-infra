@@ -71,8 +71,19 @@ END $$;
 ACTIVE_DAGS_SQL = (
     "SELECT COALESCE(json_agg(dag_id ORDER BY dag_id), '[]') FROM public.dag WHERE NOT is_paused;"
 )
+POOL_SQL = "SELECT slots FROM public.slot_pool WHERE pool='nara_api';"
 DAG_ID = re.compile(r"[A-Za-z0-9_.-]{1,250}")
 DRAIN_SECONDS = 600
+CHECK_MIGRATIONS = (
+    "run",
+    "--rm",
+    "--no-deps",
+    "admin",
+    "db",
+    "check-migrations",
+    "--migration-wait-timeout",
+    "5",
+)
 GATE_SQL = """SELECT CASE WHEN count(*)=0 THEN '0'
 WHEN count(*)=2 AND count(*) FILTER (WHERE tgenabled='A' AND tgtype=31
 AND tgrelid IN ('public.dag_run'::regclass,'public.task_instance'::regclass)
@@ -93,6 +104,12 @@ def validate_image(value):
     if re.fullmatch(re.escape(REPOSITORY) + r"@sha256:[0-9a-f]{64}", value) is None:
         raise RuntimeError("Exactly one immutable Mate pipelines digest is required.")
     return value
+
+
+def runtime_content(info):
+    """실행 결과를 정하는 파일 layer와 실행 설정만 꺼낸다. 라벨은 commit마다 달라 비교하지 않는다."""
+    config = {key: value for key, value in info["Config"].items() if key != "Labels"}
+    return info["RootFS"]["Layers"], config
 
 
 def root_path(path, *, directory=False, private=False):
@@ -410,14 +427,42 @@ class Deployment:
             )
             return (
                 self.sql("SELECT count(*) FROM public.import_error;") == "0"
-                and self.sql("SELECT slots FROM public.slot_pool WHERE pool='nara_api';") == "4"
+                and self.sql(POOL_SQL) == "4"
                 and int(self.sql("SELECT count(*) FROM public.dag;")) >= 10
             )
         except (RuntimeError, ValueError):
             return False
 
+    def unchanged(self, containers, previous, candidate):
+        """새 이미지의 내용과 Compose 설정이 지금 도는 것과 같고 runtime이 정상일 때만 참이다."""
+        if self.image == previous["image"]:
+            # 같은 digest를 다시 배포하는 것은 운영자가 재기동을 요청한 것이다.
+            return False
+        current = json.loads(self.docker("image", "inspect", previous["image"]))[0]
+        if runtime_content(current) != runtime_content(candidate):
+            return False
+        running = Deployment(previous["image"], self.env)
+        # 이미지 이름도 hash에 들어가므로 지금 도는 이미지로 계산한다. 비밀값 변경도 hash가 달라진다.
+        lines = running.compose("config", "--hash", "*").decode().splitlines()
+        hashes = dict(line.split() for line in lines)
+        return (
+            all(
+                containers[s]["Config"]["Labels"].get("com.docker.compose.config-hash") == hashes[s]
+                for s in SERVICES
+            )
+            and running.readiness()
+        )
+
+    def schema_current(self):
+        """새 이미지가 기대하는 schema와 지금 DB를 비교만 한다. 확인하지 못하면 migration 경로로 간다."""
+        try:
+            self.compose(*CHECK_MIGRATIONS)
+        except RuntimeError:
+            return False
+        return True
+
     def run(self, credentials):
-        """검증→idle gate→안전 종료→백업→migration→readiness 순서를 지킨다."""
+        """검증→수집 중 준비→idle gate→안전 종료→필요할 때만 migration→readiness 순서를 지킨다."""
         record = STATE / "deployment.json"
         if record.exists():
             root_path(record, private=True)
@@ -468,6 +513,10 @@ class Deployment:
             != "3.2.1"
         ):
             raise RuntimeError("Airflow upgrades require a separately reviewed migration plan.")
+        if previous and self.unchanged(containers, previous, image):
+            # 기록과 컨테이너의 이미지가 같아야 하므로 deployment.json도 바꾸지 않는다.
+            print("READY: runtime content is unchanged; running services and collection were kept.")
+            return
         if "metadata" in containers:
             # 구성 drift를 이유로 사용 중인 DB를 재생성하면 진행 task가 손상될 수 있다.
             metadata = containers["metadata"]
@@ -484,6 +533,9 @@ class Deployment:
             raise RuntimeError("Unexpected metadata schema state.")
         if exists == "t" and previous is None:
             raise RuntimeError("Unmanaged metadata database; explicit adoption review required.")
+        # schema가 그대로면 오래 걸리는 백업을 수집이 도는 동안 끝낸다. 실패해도 멈춘 것이 없다.
+        # migration이 필요하면 복구 지점이 migration 직전이어야 하므로 서비스를 멈춘 뒤에 백업한다.
+        backup = self.backup() if exists == "t" and self.schema_current() else None
         was_closed = True
         paused = []
         state = {
@@ -522,7 +574,7 @@ class Deployment:
         atomic(record, state)
         try:
             self.stop_idle(containers)
-            state["backup"] = self.backup()
+            state["backup"] = backup or self.backup()
             if exists == "f":
                 password = credentials["database_password"].replace("'", "''")
                 self.sql(
@@ -531,32 +583,29 @@ class Deployment:
                     + "'; ALTER SCHEMA public OWNER TO mate_airflow; "
                     "GRANT CONNECT, TEMPORARY ON DATABASE mate_airflow TO mate_airflow;"
                 )
-            # From this point, never claim old-image rollback can undo schema changes.
-            state["phase"] = "migration-started"
-            atomic(record, state)
-            self.compose("run", "--rm", "--no-deps", "admin", "db", "migrate", timeout=600)
-            self.compose(
-                "run",
-                "--rm",
-                "--no-deps",
-                "admin",
-                "db",
-                "check-migrations",
-                "--migration-wait-timeout",
-                "5",
-            )
+            if backup is None:
+                # From this point, never claim old-image rollback can undo schema changes.
+                state["phase"] = "migration-started"
+                atomic(record, state)
+                self.compose("run", "--rm", "--no-deps", "admin", "db", "migrate", timeout=600)
+                self.compose(*CHECK_MIGRATIONS)
             self.close_gate()
-            self.compose(
-                "run",
-                "--rm",
-                "--no-deps",
-                "admin",
-                "pools",
-                "set",
-                "nara_api",
-                "4",
-                "Shared Nara OpenAPI request pool",
-            )
+            if self.sql(POOL_SQL) != "4":
+                self.compose(
+                    "run",
+                    "--rm",
+                    "--no-deps",
+                    "admin",
+                    "pools",
+                    "set",
+                    "nara_api",
+                    "4",
+                    "Shared Nara OpenAPI request pool",
+                )
+            if state["phase"] == "admission-closed":
+                # 여기부터 기존 컨테이너가 교체되므로 기존 컨테이너를 다시 켜는 복구를 할 수 없다.
+                state["phase"] = "runtime-starting"
+                atomic(record, state)
             self.compose("up", "-d", "--no-deps", "--pull", "never", *SERVICES)
             deadline = time.monotonic() + 120
             while not self.readiness():

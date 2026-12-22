@@ -356,13 +356,32 @@ class SyntheticDeployment(deploy.Deployment):
         self.current_image = deploy.REPOSITORY + "@sha256:" + "b" * 64
         self.busy = False
         self.fail_at = None
+        self.schema_outdated = False
+        self.pool_slots = "4"
+        self.old_ready = True
+        # 이미지 내용은 layer와 라벨 뺀 설정으로 비교한다. 기본은 코드가 바뀐 배포다.
+        self.contents = {
+            self.current_image: {
+                "RootFS": {"Layers": ["base", "old"]},
+                "Config": {"User": "50000"},
+            },
+            image: {"RootFS": {"Layers": ["base", "new"]}, "Config": {"User": "50000"}},
+        }
+        self.file_hashes = {s: f"hash-{s}" for s in deploy.SERVICES}
         # 운영과 같이 일부 DAG만 켜져 있고, 끝나지 않은 DagRun은 멈춘 채 남을 수 있다.
         self.active = ["mate-base-amount-recheck", "nara_bid_backfill_sync"]
         self.paused = set()
 
     def containers(self):
         result = {
-            s: {"Id": s, "Config": {"Image": self.current_image}, "State": {"Running": True}}
+            s: {
+                "Id": s,
+                "Config": {
+                    "Image": self.current_image,
+                    "Labels": {"com.docker.compose.config-hash": f"hash-{s}"},
+                },
+                "State": {"Running": True},
+            }
             for s in deploy.SERVICES
         }
         result["metadata"] = {
@@ -374,7 +393,8 @@ class SyntheticDeployment(deploy.Deployment):
     def docker(self, *args, **kwargs):
         self.events.append(args)
         if args[:2] == ("image", "inspect"):
-            return b'[{"Architecture":"amd64","Os":"linux"}]'
+            info = {"Architecture": "amd64", "Os": "linux"} | self.contents[args[2]]
+            return json.dumps([info]).encode()
         if args[0] == "run":
             return b"3.2.1\n"
         return b""
@@ -401,6 +421,8 @@ class SyntheticDeployment(deploy.Deployment):
             return ""
         if "to_regclass" in value:
             return "t"
+        if value == deploy.POOL_SQL:
+            return self.pool_slots
         if "CREATE TRIGGER" in value:
             self.events.append(("close",))
             self.closed = True
@@ -426,12 +448,19 @@ class SyntheticDeployment(deploy.Deployment):
             and self.fail_at == "migrate"
         ):
             raise RuntimeError("fixture")
+        if args == deploy.CHECK_MIGRATIONS and self.schema_outdated:
+            self.schema_outdated = False  # 다음 확인은 migrate 뒤에 온다.
+            raise RuntimeError("fixture")
+        if args[0] == "config":
+            return "".join(f"{s} {value}\n" for s, value in self.file_hashes.items()).encode()
         if args[0] == "up":
+            if self.fail_at == "up":
+                raise RuntimeError("fixture")
             self.current_image = self.image
 
     def readiness(self):
         self.events.append(("ready",))
-        return True
+        return self.old_ready or self.current_image == self.image
 
 
 @pytest.fixture
@@ -447,15 +476,106 @@ def synthetic_deployment(tmp_path, monkeypatch):
     return deployment, tmp_path
 
 
-def test_success_orders_idle_backup_migrate_health_and_restore_gate(synthetic_deployment):
+MIGRATE = ("run", "--rm", "--no-deps", "admin", "db", "migrate")
+
+
+def test_unchanged_schema_prepares_before_pause_and_only_restarts_inside(synthetic_deployment):
     deployment, directory = synthetic_deployment
     deployment.run(secrets())
     events = deployment.events
-    migration = next(
-        i
-        for i, event in enumerate(events)
-        if event[:6] == ("run", "--rm", "--no-deps", "admin", "db", "migrate")
-    )
+    # 수집이 멈춘 구간(pause~unpause)에는 종료와 기동만 남아야 한다.
+    assert events.index(deploy.CHECK_MIGRATIONS) < events.index(("backup",))
+    assert events.index(("backup",)) < events.index(("pause",))
+    window = events[events.index(("pause",)) : events.index(("unpause",))]
+    assert ("stop",) in window and any(event[0] == "up" for event in window)
+    assert not any(event[0] == "run" for event in window)
+    assert events.count(("backup",)) == 1 and MIGRATE not in events
+    record = json.loads((directory / "deployment.json").read_text())
+    assert record["phase"] == "ready" and record["image"] == IMAGE
+    assert record["backup"]["file"] == "synthetic.dump"
+
+
+def test_changed_pool_is_restored_before_new_runtime_starts(synthetic_deployment):
+    deployment, _ = synthetic_deployment
+    deployment.pool_slots = "128"
+    deployment.run(secrets())
+    names = [event[:6] for event in deployment.events]
+    pool = names.index(("run", "--rm", "--no-deps", "admin", "pools", "set"))
+    assert pool < next(i for i, event in enumerate(names) if event[0] == "up")
+
+
+def test_failed_preparation_leaves_collection_running(synthetic_deployment):
+    deployment, directory = synthetic_deployment
+    before = (directory / "deployment.json").read_bytes()
+    deployment.fail_at = "backup"
+    with pytest.raises(RuntimeError, match="fixture"):
+        deployment.run(secrets())
+    assert before == (directory / "deployment.json").read_bytes()
+    assert ("pause",) not in deployment.events and ("stop",) not in deployment.events
+
+
+def test_failed_start_without_migration_records_replaced_runtime(synthetic_deployment):
+    deployment, directory = synthetic_deployment
+    deployment.fail_at = "up"
+    with pytest.raises(RuntimeError, match="incomplete"):
+        deployment.run(secrets())
+    assert deployment.closed and ("unpause",) not in deployment.events
+    record = json.loads((directory / "deployment.json").read_text())
+    assert record["phase"] == "runtime-starting"
+    assert record["paused_dags"] == ["mate-base-amount-recheck", "nara_bid_backfill_sync"]
+
+
+@pytest.mark.parametrize(
+    "difference", [None, "layer", "config", "compose", "missing-label", "unready", "same-digest"]
+)
+def test_only_identical_healthy_runtime_is_kept_without_restart(
+    synthetic_deployment, monkeypatch, difference
+):
+    deployment, directory = synthetic_deployment
+    running = deployment.current_image
+    same = {"RootFS": {"Layers": ["base", "old"]}, "Config": {"User": "50000"}}
+    # 문서만 바뀐 commit의 이미지: 내용은 같고 commit 라벨만 다르다.
+    deployment.contents[IMAGE] = same | {"Config": same["Config"] | {"Labels": {"revision": "x"}}}
+    if difference == "layer":
+        deployment.contents[IMAGE]["RootFS"] = {"Layers": ["base", "new"]}
+    elif difference == "config":
+        deployment.contents[IMAGE]["Config"]["User"] = "0"
+    elif difference == "compose":
+        deployment.file_hashes["scheduler"] = "changed"
+    elif difference == "missing-label":
+        original = deployment.containers
+
+        def containers():
+            result = original()
+            result["api"]["Config"]["Labels"] = {}
+            return result
+
+        deployment.containers = containers
+    elif difference == "unready":
+        deployment.old_ready = False
+    elif difference == "same-digest":
+        deployment.image = running
+    before = (directory / "deployment.json").read_bytes()
+
+    def running_runtime(image, environment):
+        assert image == running
+        return deployment
+
+    monkeypatch.setattr(deploy, "Deployment", running_runtime)
+    deployment.run(secrets())
+    restarted = any(event[0] == "up" for event in deployment.events)
+    assert restarted == (difference is not None)
+    if difference is None:
+        assert before == (directory / "deployment.json").read_bytes()
+        assert not {("pause",), ("backup",), ("stop",)} & set(deployment.events)
+
+
+def test_schema_change_orders_idle_backup_migrate_health_and_restore_gate(synthetic_deployment):
+    deployment, directory = synthetic_deployment
+    deployment.schema_outdated = True
+    deployment.run(secrets())
+    events = deployment.events
+    migration = events.index(MIGRATE)
     assert (
         events.index(("pause",))
         < events.index(("close",))
@@ -505,7 +625,9 @@ def test_drain_timeout_restores_pause_and_state_without_stop_or_migration(
     assert before == (directory / "deployment.json").read_bytes()
     assert not deployment.closed and not deployment.paused
     assert deployment.events.index(("pause",)) < deployment.events.index(("unpause",))
-    assert ("stop",) not in deployment.events and ("backup",) not in deployment.events
+    # 백업은 수집이 도는 동안 끝난 준비 단계다. 보류되면 종료·migration은 시작하지 않는다.
+    assert deployment.events.index(("backup",)) < deployment.events.index(("pause",))
+    assert ("stop",) not in deployment.events and MIGRATE not in deployment.events
 
 
 def test_failed_drain_restoration_keeps_paused_list_in_durable_record(
@@ -532,6 +654,7 @@ def test_failed_drain_restoration_keeps_paused_list_in_durable_record(
 
 def test_migration_failure_preserves_closed_gate_and_never_blind_rolls_back(synthetic_deployment):
     deployment, directory = synthetic_deployment
+    deployment.schema_outdated = True
     deployment.fail_at = "migrate"
     with pytest.raises(RuntimeError, match="incomplete"):
         deployment.run(secrets())
@@ -547,6 +670,7 @@ def test_backup_failure_restores_old_gate_only_after_verified_old_health(
     synthetic_deployment, monkeypatch
 ):
     deployment, directory = synthetic_deployment
+    deployment.schema_outdated = True
     deployment.fail_at = "backup"
 
     def old_runtime(image, environment):

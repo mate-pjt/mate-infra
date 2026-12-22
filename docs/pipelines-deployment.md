@@ -129,7 +129,14 @@ DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하�
 1. root-owned 경로, 파일 권한, 단일 배포 lock, 배포 상태와 현재 컨테이너 신원을 검사한다.
 2. 후보 digest를 pull하고 Linux amd64 및 Airflow **정확히 3.2.1**인지 검사한다. Airflow upgrade는 별도 계획을 요구한다.
    같은 버전만 허용하므로 멈춘 DagRun을 schema 변경 없이 그대로 이어갈 수 있다.
+   새 이미지의 파일 layer와 실행 설정이 지금 도는 이미지와 같고(라벨은 비교하지 않는다), Compose 파일과 비밀값으로
+   계산한 `config --hash`가 떠 있는 컨테이너의 hash와 같고, runtime이 정상이면 **아무것도 멈추지 않고 성공으로 끝낸다.**
+   문서·CI만 바뀐 commit이 여기에 해당한다. 이때 `deployment.json`과 떠 있는 이미지는 이전 digest 그대로이므로
+   운영 이미지의 revision 라벨은 main HEAD가 아니라 "실행 내용이 마지막으로 바뀐 commit"일 수 있다.
+   같은 digest를 다시 배포하면 재기동 요청으로 보고 항상 아래 절차를 모두 실행한다.
 3. 기존 metadata DB가 healthy가 아니면 재시작하지 않고 중단한다. 최초 빈 DB만 새로 만든다.
+   이어서 수집이 도는 동안 새 이미지로 `db check-migrations`를 실행한다. schema가 이미 맞으면 9번의 backup을
+   **여기서 미리 끝낸다.** 이 단계가 실패하면 멈춘 것이 없으므로 그대로 거절한다. 뒤에서 배포가 보류돼도 backup 파일은 남는다.
 4. admission이 열려 있으면 켜진 DAG id를 검증해 `deployment.json`에 `phase=draining`, `paused_dags`로 **먼저 기록**하고
    그 DAG만 pause한다. 이후 끊기면 non-ready 기록이 다음 배포를 막고, 다시 켤 DAG 목록이 남는다.
 5. 켜진 DAG가 0개이고 실행 중 task가 0개가 될 때까지 최대 600초 기다린다. 멈춰 있어도 되는 task 상태는
@@ -146,9 +153,10 @@ DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하�
    `Deployment deferred`로 거절한다. 서비스 종료·backup·migration은 하지 않는다.
 8. 실행 중 task가 없는 API/processor/scheduler에 TERM만 보내고 종료를 확인한다. 제한 시간 90초 후에도 남아 있으면
    Docker stop/SIGKILL/강제 recreate를 실행하지 않는다.
-9. root 전용 backup을 만들고 pg_restore 목록 검증 후 명시적 `airflow db migrate` exit code와
+9. 3번에서 schema가 맞지 않았거나 확인하지 못했을 때만 실행한다. 복구 지점이 migration 직전이 되도록 서비스를 멈춘
+   지금 root 전용 backup을 만들고 pg_restore 목록 검증 후 명시적 `airflow db migrate` exit code와
    `db check-migrations`를 확인한다. 공식 `_AIRFLOW_DB_MIGRATE` 자동 경로는 사용하지 않는다.
-10. gate를 재확인하고 `nara_api` pool 4슬롯을 확인/설정한 뒤 모든 새 서비스를 기동한다.
+10. gate를 재확인하고 `nara_api` pool이 4슬롯이 아니면 설정한 뒤 모든 새 서비스를 기동한다.
     모든 DAG가 paused이므로 닫힌 gate 아래 due DAG가 scheduler를 종료시키는 문제가 생기지 않는다.
 11. 이미지 일치, API 응답의 metadata/scheduler/processor heartbeat, import 오류 0, DAG 등록과 pool을 확인한다.
     기존에 열려 있었던 admission만 복원하고, **gate를 연 뒤에** 배포가 pause한 DAG만 다시 켠다.
@@ -171,6 +179,8 @@ DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하�
   gate가 열린 것을 확인한 뒤에만 그 목록을 unpause한다. 닫힌 gate 아래에서 unpause하지 않는다.
 - migration 이전 실패: 기존 container ID가 그대로이고 기존 runtime readiness를 다시 증명한 때만 기존 admission을 복원한다.
   복원 검증 실패 시 새 이미지로 바꾸거나 task를 강제 종료하지 않는다.
+- `phase=runtime-starting`: migration 없이 컨테이너 교체를 시작한 뒤 실패했다. schema는 바뀌지 않았고 gate는 닫혀 있다.
+  자동 rollback은 하지 않는다. 실제 컨테이너·gate를 확인하고 `paused_dags`를 위 규칙대로 되돌린다.
 - migration 시작 이후 실패: **이전 이미지 자동 rollback을 하지 않는다.** gate·실제 schema·backup·서비스 상태를 확인하고
   필요하면 별도 DB 복구+동일 키 복구+호환 이미지 기동을 검토한다. volume 삭제나 `down -v`는 금지한다.
 - admission 복원/마지막 state 기록 실패: durable `restoring-admission`은 gate가 이미 열렸을 가능성을 뜻한다.
