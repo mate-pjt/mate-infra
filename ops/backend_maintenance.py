@@ -215,6 +215,10 @@ def locked(path, helper):
         yield
 
 
+class StageExpired(RuntimeError):
+    """단계 제한 시간이 끝나 명령을 시작하지 못했거나 실행 중에 끊었다."""
+
+
 class Journal:
     def __init__(self, root, helper):
         self.path = root / "state/prod-maintenance.json"
@@ -436,7 +440,7 @@ class Production:
             ceiling if self.deadline is None else min(ceiling, self.deadline - time.monotonic())
         )
         if remaining <= 0:
-            raise RuntimeError("Maintenance stage timed out; no automatic recovery.")
+            raise StageExpired("Maintenance stage timed out; no automatic recovery.")
         return remaining
 
     def wait_until(self, predicate, seconds):
@@ -464,8 +468,12 @@ class Production:
                 env=ENV,
                 timeout=self.timeout(timeout),
             )
-        except (OSError, subprocess.TimeoutExpired):
-            raise RuntimeError("Command outcome unknown; inspect durable prod state.") from None
+        except (OSError, subprocess.TimeoutExpired) as failure:
+            message = "Command outcome unknown; inspect durable prod state."
+            expired = self.deadline is not None and time.monotonic() >= self.deadline
+            if isinstance(failure, subprocess.TimeoutExpired) and expired:
+                raise StageExpired(message) from None
+            raise RuntimeError(message) from None
         if result.returncode or (quiet_stderr and result.stderr):
             raise RuntimeError("Prod command failed; sensitive output suppressed.")
         return result.stdout
@@ -1206,8 +1214,17 @@ class Production:
             gate.fence()
             self.probe(policy, ledger["writer_epoch_floor"])
         self.journal.write("waiting-idle")
+
+        def pipelines_idle():
+            # 대기 시간이 끝나는 순간에 걸린 조회는 읽기 전용이라 결과를 몰라도 안전하게 보류할 수 있다.
+            # 오류로 끝내면 기록이 '진행 중'으로 남아 이후 배포가 모두 막힌다.
+            try:
+                return not gate.busy()
+            except StageExpired:
+                return False
+
         with self.stage(600):
-            idle = self.wait_until(lambda: not gate.busy(), 600)
+            idle = self.wait_until(pipelines_idle, 600)
         if not idle:
             return self.defer(gate, original_gate, routes, old, pipeline_ids)
         self.journal.write("close-admission-intent")

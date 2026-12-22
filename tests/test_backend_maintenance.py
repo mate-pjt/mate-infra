@@ -716,6 +716,43 @@ def test_busy_deferral_keeps_server_routes_and_gate_unchanged(scenario, race):
     assert p.journal.read()["phase"] == "deferred-busy"
 
 
+def test_idle_query_cut_off_by_the_wait_budget_defers_instead_of_failing(scenario, monkeypatch):
+    """대기 시간이 끝나기 직전에 시작한 유휴 조회가 끊겨도 기록을 '진행 중'으로 남기지 않고 보류한다."""
+    p, gate, state, args = scenario
+    clock = [0.0]
+    monkeypatch.setattr(m.time, "monotonic", lambda: clock[0])
+    production_command = m.Production.command.__get__(p)
+
+    def run(*command, timeout, **kwargs):
+        clock[0] += timeout
+        raise m.subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(m.subprocess, "run", run)
+
+    def busy():
+        clock[0] = 599.9
+        production_command("exec", "metadata", "psql", timeout=15)
+
+    gate.busy = busy
+    monkeypatch.setattr(deploy, "wait_until", lambda predicate, timeout: predicate())
+    assert p.maintenance(*args) == "DEFERRED_BUSY"
+    assert state["running"] and not state["candidate"] and not gate.guard
+    assert p.journal.read()["phase"] == "deferred-busy"
+
+
+def test_idle_query_failure_within_the_wait_budget_still_stops_the_deploy(scenario):
+    """대기 시간이 남았는데 조회가 실패하면 원인을 모르므로 지금처럼 멈추고 기록을 남긴다."""
+    p, gate, _, args = scenario
+
+    def busy():
+        raise RuntimeError("Prod command failed; sensitive output suppressed.")
+
+    gate.busy = busy
+    with pytest.raises(RuntimeError, match="Prod command failed"):
+        p.maintenance(*args)
+    assert p.journal.read()["phase"] == "waiting-idle"
+
+
 def test_original_closed_gate_is_never_reinstalled_or_opened(scenario):
     p, gate, state, args = scenario
     gate.current = closed_gate()
