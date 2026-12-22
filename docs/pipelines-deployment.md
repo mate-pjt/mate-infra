@@ -129,14 +129,14 @@ DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하�
 1. root-owned 경로, 파일 권한, 단일 배포 lock, 배포 상태와 현재 컨테이너 신원을 검사한다.
 2. 후보 digest를 pull하고 Linux amd64 및 Airflow **정확히 3.2.1**인지 검사한다. Airflow upgrade는 별도 계획을 요구한다.
    같은 버전만 허용하므로 멈춘 DagRun을 schema 변경 없이 그대로 이어갈 수 있다.
+3. 기존 metadata DB가 healthy가 아니면 재시작하지 않고 중단한다. 최초 빈 DB만 새로 만든다. gate가 일부만 있어도 거절한다.
    새 이미지의 파일 layer와 실행 설정이 지금 도는 이미지와 같고(라벨은 비교하지 않는다), Compose 파일과 비밀값으로
    계산한 `config --hash`가 떠 있는 컨테이너의 hash와 같고, runtime이 정상이면 **아무것도 멈추지 않고 성공으로 끝낸다.**
    문서·CI만 바뀐 commit이 여기에 해당한다. 이때 `deployment.json`과 떠 있는 이미지는 이전 digest 그대로이므로
    운영 이미지의 revision 라벨은 main HEAD가 아니라 "실행 내용이 마지막으로 바뀐 commit"일 수 있다.
    같은 digest를 다시 배포하면 재기동 요청으로 보고 항상 아래 절차를 모두 실행한다.
-3. 기존 metadata DB가 healthy가 아니면 재시작하지 않고 중단한다. 최초 빈 DB만 새로 만든다.
-   이어서 수집이 도는 동안 새 이미지로 `db check-migrations`를 실행한다. schema가 이미 맞으면 9번의 backup을
-   **여기서 미리 끝낸다.** 이 단계가 실패하면 멈춘 것이 없으므로 그대로 거절한다. 뒤에서 배포가 보류돼도 backup 파일은 남는다.
+   달라졌으면 수집이 도는 동안 새 이미지로 `db check-migrations`를 실행한다. schema가 이미 맞으면 9번의 backup을
+   **여기서 미리 끝낸다.** 확인 명령이 시간 초과되거나 확인용 컨테이너가 남거나 backup이 실패하면 멈춘 것 없이 거절한다.
 4. admission이 열려 있으면 켜진 DAG id를 검증해 `deployment.json`에 `phase=draining`, `paused_dags`로 **먼저 기록**하고
    그 DAG만 pause한다. 이후 끊기면 non-ready 기록이 다음 배포를 막고, 다시 켤 DAG 목록이 남는다.
 5. 켜진 DAG가 0개이고 실행 중 task가 0개가 될 때까지 최대 600초 기다린다. 멈춰 있어도 되는 task 상태는
@@ -150,10 +150,10 @@ DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하�
    API/manual trigger, scheduler 생성, CLI task clear도 metadata 쓰기 경계에서 거절된다. 3초 lock timeout은 fail-closed다.
    이는 승인된 코드/운영자가 gate를 임의 해제하지 않는다는 신뢰 경계이며 악의적인 DB owner 방어 도구는 아니다.
 7. 600초 안에 drain되지 않으면 원래 admission을 먼저 복원하고 pause한 DAG만 다시 켠 뒤, 이전 기록으로 되돌리고
-   `Deployment deferred`로 거절한다. 서비스 종료·backup·migration은 하지 않는다.
+   `Deployment deferred`로 거절한다. 서비스 종료·migration은 하지 않는다. 3번에서 미리 만든 backup 파일은 남는다.
 8. 실행 중 task가 없는 API/processor/scheduler에 TERM만 보내고 종료를 확인한다. 제한 시간 90초 후에도 남아 있으면
    Docker stop/SIGKILL/강제 recreate를 실행하지 않는다.
-9. 3번에서 schema가 맞지 않았거나 확인하지 못했을 때만 실행한다. 복구 지점이 migration 직전이 되도록 서비스를 멈춘
+9. 3번에서 schema가 맞지 않았을 때만 실행한다. 복구 지점이 migration 직전이 되도록 서비스를 멈춘
    지금 root 전용 backup을 만들고 pg_restore 목록 검증 후 명시적 `airflow db migrate` exit code와
    `db check-migrations`를 확인한다. 공식 `_AIRFLOW_DB_MIGRATE` 자동 경로는 사용하지 않는다.
 10. gate를 재확인하고 `nara_api` pool이 4슬롯이 아니면 설정한 뒤 모든 새 서비스를 기동한다.

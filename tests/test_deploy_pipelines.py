@@ -357,6 +357,10 @@ class SyntheticDeployment(deploy.Deployment):
         self.busy = False
         self.fail_at = None
         self.schema_outdated = False
+        self.check_error = "Deployment command failed; sensitive output suppressed."
+        self.leftover = False
+        self.metadata_health = "healthy"
+        self.gate_state = None
         self.pool_slots = "4"
         self.old_ready = True
         # 이미지 내용은 layer와 라벨 뺀 설정으로 비교한다. 기본은 코드가 바뀐 배포다.
@@ -386,8 +390,10 @@ class SyntheticDeployment(deploy.Deployment):
         }
         result["metadata"] = {
             "Config": {"Image": deploy.METADATA_IMAGE},
-            "State": {"Running": True, "Health": {"Status": "healthy"}},
+            "State": {"Running": True, "Health": {"Status": self.metadata_health}},
         }
+        if self.leftover:
+            raise RuntimeError("Unexpected pipelines container; manual inspection required.")
         return result
 
     def docker(self, *args, **kwargs):
@@ -401,7 +407,7 @@ class SyntheticDeployment(deploy.Deployment):
 
     def sql(self, value):
         if value == deploy.GATE_SQL:
-            return "2" if self.closed else "0"
+            return self.gate_state or ("2" if self.closed else "0")
         if value == deploy.BUSY_SQL:
             raise AssertionError("Pipelines deploy must not wait for DagRun completion")
         if value == deploy.EXECUTING_SQL:
@@ -450,7 +456,8 @@ class SyntheticDeployment(deploy.Deployment):
             raise RuntimeError("fixture")
         if args == deploy.CHECK_MIGRATIONS and self.schema_outdated:
             self.schema_outdated = False  # 다음 확인은 migrate 뒤에 온다.
-            raise RuntimeError("fixture")
+            self.leftover = self.fail_at == "leftover"
+            raise RuntimeError(self.check_error)
         if args[0] == "config":
             return "".join(f"{s} {value}\n" for s, value in self.file_hashes.items()).encode()
         if args[0] == "up":
@@ -514,6 +521,23 @@ def test_failed_preparation_leaves_collection_running(synthetic_deployment):
     assert ("pause",) not in deployment.events and ("stop",) not in deployment.events
 
 
+@pytest.mark.parametrize("problem", ["timeout", "leftover"])
+def test_unanswered_schema_check_is_refused_before_collection_stops(synthetic_deployment, problem):
+    deployment, directory = synthetic_deployment
+    before = (directory / "deployment.json").read_bytes()
+    deployment.schema_outdated = True
+    if problem == "timeout":
+        deployment.check_error = "Deployment command timed out or could not start; inspect state."
+    else:
+        deployment.fail_at = "leftover"
+    message = "timed out" if problem == "timeout" else "Unexpected pipelines container"
+    with pytest.raises(RuntimeError, match=message):
+        deployment.run(secrets())
+    # 확인용 컨테이너가 남아도 기존 서비스와 기록은 그대로여야 한다.
+    assert before == (directory / "deployment.json").read_bytes()
+    assert not {("pause",), ("stop",), ("backup",)} & set(deployment.events)
+
+
 def test_failed_start_without_migration_records_replaced_runtime(synthetic_deployment):
     deployment, directory = synthetic_deployment
     deployment.fail_at = "up"
@@ -568,6 +592,19 @@ def test_only_identical_healthy_runtime_is_kept_without_restart(
     if difference is None:
         assert before == (directory / "deployment.json").read_bytes()
         assert not {("pause",), ("backup",), ("stop",)} & set(deployment.events)
+
+
+@pytest.mark.parametrize("problem", ["partial-gate", "unhealthy-metadata"])
+def test_identical_image_never_hides_broken_gate_or_metadata(synthetic_deployment, problem):
+    deployment, _ = synthetic_deployment
+    deployment.contents[IMAGE] = deployment.contents[deployment.current_image]
+    if problem == "partial-gate":
+        deployment.gate_state = "unknown"
+    else:
+        deployment.metadata_health = "unhealthy"
+    with pytest.raises(RuntimeError, match="admission gate|metadata DB is not healthy"):
+        deployment.run(secrets())
+    assert ("pause",) not in deployment.events
 
 
 def test_schema_change_orders_idle_backup_migrate_health_and_restore_gate(synthetic_deployment):

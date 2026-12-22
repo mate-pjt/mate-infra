@@ -454,10 +454,14 @@ class Deployment:
         )
 
     def schema_current(self):
-        """새 이미지가 기대하는 schema와 지금 DB를 비교만 한다. 확인하지 못하면 migration 경로로 간다."""
+        """새 이미지가 기대하는 schema와 지금 DB를 비교만 한다. 다르다고 답했을 때만 migration 경로로 간다."""
         try:
             self.compose(*CHECK_MIGRATIONS)
-        except RuntimeError:
+        except RuntimeError as error:
+            # 시간 초과·시작 실패는 답이 아니고 확인용 컨테이너가 남을 수 있다. 서비스를 멈추기 전에 거절한다.
+            if not str(error).startswith("Deployment command failed"):
+                raise
+            self.containers()
             return False
         return True
 
@@ -513,10 +517,6 @@ class Deployment:
             != "3.2.1"
         ):
             raise RuntimeError("Airflow upgrades require a separately reviewed migration plan.")
-        if previous and self.unchanged(containers, previous, image):
-            # 기록과 컨테이너의 이미지가 같아야 하므로 deployment.json도 바꾸지 않는다.
-            print("READY: runtime content is unchanged; running services and collection were kept.")
-            return
         if "metadata" in containers:
             # 구성 drift를 이유로 사용 중인 DB를 재생성하면 진행 task가 손상될 수 있다.
             metadata = containers["metadata"]
@@ -533,6 +533,14 @@ class Deployment:
             raise RuntimeError("Unexpected metadata schema state.")
         if exists == "t" and previous is None:
             raise RuntimeError("Unmanaged metadata database; explicit adoption review required.")
+        if previous:
+            self.gate()  # 일부만 설치된 gate는 재시작을 건너뛰는 배포에서도 거절한다.
+            if self.unchanged(containers, previous, image):
+                # 기록과 컨테이너의 이미지가 같아야 하므로 deployment.json도 바꾸지 않는다.
+                print(
+                    "READY: runtime content is unchanged; running services and collection were kept."
+                )
+                return
         # schema가 그대로면 오래 걸리는 백업을 수집이 도는 동안 끝낸다. 실패해도 멈춘 것이 없다.
         # migration이 필요하면 복구 지점이 migration 직전이어야 하므로 서비스를 멈춘 뒤에 백업한다.
         backup = self.backup() if exists == "t" and self.schema_current() else None
