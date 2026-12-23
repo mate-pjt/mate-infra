@@ -1,5 +1,6 @@
 """운영 Compose 경계: prod만 연결하고 고정 이미지·별도 metadata·private API를 유지한다."""
 
+import json
 from pathlib import Path
 
 import yaml
@@ -11,14 +12,22 @@ def compose():
     )
 
 
-def test_runtime_roles_have_one_image_and_no_source_mounts():
+def test_runtime_roles_have_one_image_and_only_read_released_code():
     services = compose()["services"]
     for name in ("api", "scheduler", "processor", "admin"):
         service = services[name]
         assert service["image"] == "${PIPELINES_IMAGE:?An approved digest is required}"
         assert service["read_only"] is True and service["user"] == "50000:0"
         assert service["cap_drop"] == ["ALL"]
-        assert [v["target"] for v in service["volumes"]] == ["/opt/airflow/logs"]
+        logs, code = service["volumes"]
+        assert logs["target"] == "/opt/airflow/logs"
+        assert code == {
+            "type": "bind",
+            "source": "/var/lib/mate-pipelines/releases",
+            "target": "/opt/mate/releases",
+            "read_only": True,
+            "bind": {"create_host_path": False},
+        }
         environment = service["environment"]
         assert environment["MATE_BACKEND_BASE_URL"] == "https://api.mate-bid.com"
         assert environment["AIRFLOW__CORE__EXECUTOR"] == "LocalExecutor"
@@ -27,6 +36,23 @@ def test_runtime_roles_have_one_image_and_no_source_mounts():
         assert "_AIRFLOW_DB_MIGRATE" not in environment
         assert "_PIP_ADDITIONAL_REQUIREMENTS" not in environment
         assert environment["AIRFLOW__API_AUTH__JWT_EXPIRATION_TIME"] == "3600"
+
+
+def test_runs_read_versioned_releases_and_airflow_never_cleans_them():
+    for name in ("api", "scheduler", "processor", "admin"):
+        environment = compose()["services"][name]["environment"]
+        assert json.loads(environment["AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST"]) == [
+            {
+                "name": "dags-folder",
+                "classpath": "release_bundle.ReleaseBundle",
+                "kwargs": {"root": "/opt/mate/releases"},
+            }
+        ]
+        # 켜 두면 릴리스가 쌓인 뒤 scheduler가 FileNotFoundError로 종료된다(2026-12-22 실험).
+        assert environment["AIRFLOW__DAG_PROCESSOR__STALE_BUNDLE_CLEANUP_INTERVAL"] == "0"
+        # 이미지 안의 components가 남으면 실행마다 고정한 릴리스 대신 이미지 코드를 읽는다.
+        assert "/opt/mate/components" not in environment["PYTHONPATH"]
+        assert "/opt/mate/config" in environment["PYTHONPATH"].split(":")
 
 
 def test_private_api_separate_database_and_persistent_storage():

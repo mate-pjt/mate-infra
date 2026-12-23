@@ -21,6 +21,18 @@ from ops.airflow_runtime import backend_auth as runtime
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = host.REPOSITORY + "@sha256:" + "a" * 64
 PASSWORD = b"fixture-only-password-never-a-real-secret"
+LOGS = {
+    "Type": "bind",
+    "Source": "/var/lib/mate-pipelines/logs",
+    "Destination": "/opt/airflow/logs",
+    "RW": True,
+}
+RELEASES = {
+    "Type": "bind",
+    "Source": "/var/lib/mate-pipelines/releases",
+    "Destination": "/opt/mate/releases",
+    "RW": False,
+}
 
 
 @pytest.fixture
@@ -45,13 +57,7 @@ def installed(tmp_path, monkeypatch):
             "service": service,
             "user": "50000:0",
             "read_only": True,
-            "mounts": [
-                {
-                    "Type": "bind",
-                    "Source": "/var/lib/mate-pipelines/logs",
-                    "Destination": "/opt/airflow/logs",
-                }
-            ],
+            "mounts": [LOGS, RELEASES],
         }
         for service in ("api", "scheduler", "processor", "metadata")
     }
@@ -116,6 +122,8 @@ def test_incomplete_or_open_deployment_never_executes(installed, change):
         {"user": "0:0"},
         {"read_only": False},
         {"mounts": [{"Type": "bind", "Source": "/untrusted", "Destination": "/opt/mate/config"}]},
+        {"mounts": [LOGS, RELEASES | {"RW": True}]},
+        {"mounts": [LOGS, RELEASES | {"Source": "/untrusted"}]},
     ],
 )
 def test_container_mismatch_never_executes(installed, change):

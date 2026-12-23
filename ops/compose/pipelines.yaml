@@ -1,4 +1,5 @@
-# Root-owned immutable runtime contract. No checkout/source mount on the VM.
+# Root-owned immutable runtime contract. No checkout mount on the VM.
+# 수집 코드는 배포가 승인된 이미지에서 꺼내 둔 root 소유 릴리스 폴더를 읽기 전용으로만 읽는다.
 x-airflow: &airflow
   image: ${PIPELINES_IMAGE:?An approved digest is required}
   user: "50000:0"
@@ -16,6 +17,11 @@ x-airflow: &airflow
       source: /var/lib/mate-pipelines/logs
       target: /opt/airflow/logs
       bind: {create_host_path: false}
+    - type: bind
+      source: /var/lib/mate-pipelines/releases
+      target: /opt/mate/releases
+      read_only: true
+      bind: {create_host_path: false}
   environment: &airflow-environment
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: ${PIPELINES_DATABASE_URL:?}
     AIRFLOW__CORE__FERNET_KEY: ${PIPELINES_FERNET_KEY:?}
@@ -29,6 +35,14 @@ x-airflow: &airflow
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
     AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://api:8080/execution/
     AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    # 이미지 안의 components를 빼야 실행마다 고정된 릴리스의 코드를 읽는다.
+    PYTHONPATH: /opt/mate/config:/home/airflow/.local/lib/python3.13/site-packages
+    # 이름을 바꾸면 도는 실행이 코드를 찾지 못한다. Airflow 기본 이름을 그대로 쓴다.
+    AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST: >-
+      [{"name": "dags-folder", "classpath": "release_bundle.ReleaseBundle",
+      "kwargs": {"root": "/opt/mate/releases"}}]
+    # 자동 정리는 이 폴더 구조를 몰라 scheduler를 종료시킨다. 릴리스는 배포가 관리한다.
+    AIRFLOW__DAG_PROCESSOR__STALE_BUNDLE_CLEANUP_INTERVAL: "0"
     MATE_BACKEND_BASE_URL: https://api.mate-bid.com
     MATE_BACKEND_INGESTION_TOKEN: ${PIPELINES_INGESTION_TOKEN:?}
     NARA_SERVICE_KEY: ${PIPELINES_NARA_SERVICE_KEY:?}

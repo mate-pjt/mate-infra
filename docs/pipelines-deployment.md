@@ -56,7 +56,9 @@ secret 읽기 권한으로 취급한다. registry 인증은 root의 승인된 �
 metadata DB는 외부 포트 없는 `mate_pipelines_metadata` named volume에 저장한다. application role은
 NOSUPERUSER/NOCREATEDB/NOCREATEROLE이며 public schema owner다. gate 설치와 backup만 관리자 role을 사용한다.
 `/var/lib/mate-pipelines/logs`는 UID 50000/GID 0, 0750이며 runtime에 유일하게 쓰기 가능한 host 로그 경로다.
-코드는 이미지에서만 제공하고 checkout/DAG/component 소스 bind mount는 없다.
+수집 코드는 배포가 승인된 이미지에서 꺼내 `/var/lib/mate-pipelines/releases/<릴리스>`(root 소유)에 두고, 컨테이너는
+읽기 전용으로만 연결한다. checkout이나 개발 소스 bind mount는 없다. 자세한 구조는
+[코드만 바뀐 배포](#코드만-바뀐-배포)에 있다.
 Fernet/JWT/FAB 키는 metadata와 함께 복구할 수 있도록 별도 암호화 backup을 운영자가 보관해야 한다.
 이 도구는 secret을 백업 아카이브나 Git에 복제하지 않는다.
 
@@ -130,12 +132,14 @@ DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하�
 2. 후보 digest를 pull하고 Linux amd64 및 Airflow **정확히 3.2.1**인지 검사한다. Airflow upgrade는 별도 계획을 요구한다.
    같은 버전만 허용하므로 멈춘 DagRun을 schema 변경 없이 그대로 이어갈 수 있다.
 3. 기존 metadata DB가 healthy가 아니면 재시작하지 않고 중단한다. 최초 빈 DB만 새로 만든다. gate가 일부만 있어도 거절한다.
-   새 이미지의 파일 layer와 실행 설정이 지금 도는 이미지와 같고(라벨은 비교하지 않는다), Compose 파일과 비밀값으로
-   계산한 `config --hash`가 떠 있는 컨테이너의 hash와 같고, runtime이 정상이면 **아무것도 멈추지 않고 성공으로 끝낸다.**
-   문서·CI만 바뀐 commit이 여기에 해당한다. 이때 `deployment.json`과 떠 있는 이미지는 이전 digest 그대로이므로
+   수집 코드를 뺀 이미지의 파일 layer와 실행 설정이 지금 도는 이미지와 같고(라벨은 비교하지 않는다), Compose 파일과
+   비밀값으로 계산한 `config --hash`가 떠 있는 컨테이너의 hash와 같고, runtime이 정상이면 서비스를 멈추지 않는다.
+   수집 코드까지 같으면 **아무것도 하지 않고 성공으로 끝낸다.** 수집 코드만 다르면 아래
+   [코드만 바뀐 배포](#코드만-바뀐-배포)로 끝낸다. 문서·CI만 바뀐 commit은 코드까지 같은 경우다. 이때 `deployment.json`과 떠 있는 이미지는 이전 digest 그대로이므로
    운영 이미지의 revision 라벨은 main HEAD가 아니라 "실행 내용이 마지막으로 바뀐 commit"일 수 있다.
-   같은 digest를 다시 배포하면 재기동 요청으로 보고 항상 아래 절차를 모두 실행한다.
-   달라졌으면 수집이 도는 동안 새 이미지로 `db check-migrations`를 실행한다. schema가 이미 맞으면 9번의 backup을
+   마지막으로 배포한 digest(`deployment.json`의 `code_image`)를 다시 배포하면 재기동 요청으로 보고 항상 아래 절차를 모두 실행한다.
+   코드만 바뀐 배포 뒤에는 `image`(떠 있는 컨테이너의 digest)가 이와 다르다. `image`를 배포하면 재기동이 아니라 **코드가 그 버전으로 되돌아간다.**
+   그 밖의 변경이면 새 코드를 릴리스 폴더로 꺼내 읽히는지 먼저 검사한다. 이어서 수집이 도는 동안 새 이미지로 `db check-migrations`를 실행한다. schema가 이미 맞으면 9번의 backup을
    **여기서 미리 끝낸다.** Airflow가 "적용하지 않은 migration이 있다"고 답했을 때만 schema가 다른 것으로 본다.
    접속 오류·시간 초과처럼 답을 얻지 못했거나 확인용 컨테이너가 남거나 backup이 실패하면 멈춘 것 없이 거절한다.
 4. admission이 열려 있으면 켜진 DAG id를 검증해 `deployment.json`에 `phase=draining`, `paused_dags`로 **먼저 기록**하고
@@ -157,9 +161,9 @@ DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하�
 9. 3번에서 schema가 맞지 않았을 때만 실행한다. 복구 지점이 migration 직전이 되도록 서비스를 멈춘
    지금 root 전용 backup을 만들고 pg_restore 목록 검증 후 명시적 `airflow db migrate` exit code와
    `db check-migrations`를 확인한다. 공식 `_AIRFLOW_DB_MIGRATE` 자동 경로는 사용하지 않는다.
-10. gate를 재확인하고 `nara_api` pool이 4슬롯이 아니면 설정한 뒤 모든 새 서비스를 기동한다.
+10. gate를 재확인하고 `nara_api` pool이 4슬롯이 아니면 설정한 뒤, `releases/current`를 새 릴리스로 바꾸고 모든 새 서비스를 기동한다.
     모든 DAG가 paused이므로 닫힌 gate 아래 due DAG가 scheduler를 종료시키는 문제가 생기지 않는다.
-11. 이미지 일치, API 응답의 metadata/scheduler/processor heartbeat, import 오류 0, DAG 등록과 pool을 확인한다.
+11. 새 릴리스의 모든 DAG를 서비스를 켠 뒤 새로 읽고 빠진 DAG는 꺼졌는지(최대 240초)와 이미지 일치, API 응답의 metadata/scheduler/processor heartbeat, import 오류 0, DAG 등록과 pool을 확인한다.
     기존에 열려 있었던 admission만 복원하고, **gate를 연 뒤에** 배포가 pause한 DAG만 다시 켠다.
     gate를 여는 순간 scheduler의 조회와 교착되면 트랜잭션이 rollback된다. gate가 닫힌 채일 때만 최대 5번 시도한다.
     운영자가 원래 pause해 둔 DAG는 건드리지 않는다. 멈췄던 DagRun은 이 시점부터 이어서 실행된다.
@@ -170,9 +174,35 @@ DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하�
 첫 설치는 모든 DAG가 paused이고 admission도 **닫힌 상태를 유지**한다. root 도구에서 DAG를 unpause하거나
 실제 수집을 시작하지 않는다. 따라서 초기 runtime readiness 성공은 자동 수집 허가가 아니다.
 
+### 코드만 바뀐 배포
+
+`dags/`나 `components/`만 바뀌면 scheduler와 API를 재시작하지 않는다. 수집은 배포 중에도 계속된다.
+`mate-pipelines` 이미지는 수집 코드를 항상 **마지막 layer 하나**에 두므로, 그 layer만 다르면 코드만 바뀐 것이다.
+CI build cache가 사라지면 다른 layer도 달라져 위의 drain 배포로 처리된다. 멈추는 시간이 생길 뿐 결과는 같다.
+
+1. 이미지의 `dags`와 `components`를 `releases/<layer ID 앞 12자>`로 꺼낸다. 다 꺼낸 폴더만 이 이름을 갖는다.
+2. 새 이미지의 일회성 컨테이너에서 그 폴더를 읽어 본다. import 오류가 있거나 DAG가 10개보다 적으면
+   `New DAG code does not load`로 거절한다. 이때까지 바뀐 것은 없다.
+3. `deployment.json`에 `phase=code-switching`을 기록하고 DAG 파일을 읽는 processor만 TERM으로 끈다.
+4. `releases/current` 링크를 새 릴리스로 바꾸고 processor를 다시 켠다. 멈춘 채 바꿔야 옛 파일을 읽던 결과가
+   새 릴리스로 기록되지 않는다.
+5. 2번에서 읽은 DAG가 새로 추가된 것까지 **모두, processor를 다시 켠 뒤에** 새 릴리스로 읽히고, 빠진 DAG는 꺼지고, runtime이 정상이면 끝낸다. 240초 안에 되지 않으면 이전 릴리스로 되돌리고 거절한다.
+
+알아둘 점:
+
+- **고친 코드는 새로 시작하는 DagRun부터 적용된다.** Airflow가 DagRun마다 시작할 때의 릴리스를 기록하므로,
+  도는 중이던 DagRun은 남은 task와 재시도까지 처음 릴리스로 끝난다. 몇 시간짜리 DagRun도 같다.
+  급히 고친 코드를 바로 적용해야 하면 그 DagRun을 끝내고 새로 시작해야 한다.
+- 이 방식을 처음 적용하기 전에 시작한 DagRun은 릴리스 기록이 없어 끝날 때까지 `current`를 따라간다. 기존 배포와 같은 동작이다.
+- 릴리스 폴더는 지우지 않는다. 도는 DagRun과 재시도가 옛 폴더를 쓰며, 폴더 하나는 약 1MB다.
+- Airflow의 자동 정리(`stale_bundle_cleanup_interval`)는 0으로 끈다. 켜면 이 폴더 구조에서 scheduler가 종료된다.
+- `deployment.json`의 `image`는 떠 있는 컨테이너의 이미지, `code_image`는 마지막으로 코드를 배포한 이미지다.
+  코드만 바뀐 배포 뒤에는 둘이 다르다. 지금 도는 수집 코드는 `release`와 `code_image`로 확인한다.
+- 코드를 되돌릴 때는 이전 코드의 digest를 배포한다. 서비스를 멈추지 않는다.
+
 ## 장애·복구 경계
 
-`/var/lib/mate-pipelines/deployment.json`은 root 0600이며 phase/image/이전 image/backup 경로와 SHA256만 기록한다.
+`/var/lib/mate-pipelines/deployment.json`은 root 0600이며 phase/image/이전 image/코드 image/릴리스/DAG 목록/backup 경로와 SHA256만 기록한다.
 진행 중 기록이 남아 있으면 다음 자동 배포는 거절한다. 파일을 삭제해 검사를 우회하지 않는다.
 
 - drain 제한 시간 초과/lock 경쟁: admission과 pause를 원래대로 되돌리고 기존 run을 이어서 실행한다.
@@ -183,6 +213,18 @@ DAG를 pause하면 DagRun과 task 기록은 DB에 멈춘 채 남고, unpause하�
   복원 검증 실패 시 새 이미지로 바꾸거나 task를 강제 종료하지 않는다.
 - `phase=runtime-starting`: migration 없이 컨테이너 교체를 시작한 뒤 실패했다. schema는 바뀌지 않았고 gate는 닫혀 있다.
   자동 rollback은 하지 않는다. 실제 컨테이너·gate를 확인하고 `paused_dags`를 위 규칙대로 되돌린다.
+- `phase=code-switching`: 코드만 바꾸다 실패했고 이전 릴리스로 되돌리는 것도 확인하지 못했다. scheduler는 계속 돌고
+  이미 시작한 DagRun은 영향이 없다. 그동안 다음 배포는 거절된다.
+  어느 쪽이든 끝내려면 아래 **완료 조건**이 모두 맞아야 한다. 하나라도 다르면 `ready`로 바꾸지 않는다.
+  - 기준 목록의 DAG가 **하나도 빠짐없이** 기준 릴리스의 `bundle_version`으로 등록됐고, `last_parsed_time`이 processor 시작 이후다.
+  - 목록에 없는 DAG 중 `is_stale=false`인 것이 없다. import 오류가 0이고 API·scheduler·processor가 정상이다.
+
+  새 릴리스 유지: `releases/current`가 기록의 `release`이고, 기록의 `dags`를 기준으로 완료 조건이 맞으면 링크를 바꾸지 않는다.
+  기록의 `phase`를 `ready`로 고치고 `restore`를 지운다.
+
+  되돌리기: **processor를 TERM으로 끄고 종료 확인 → 링크를 `previous_release`로 변경 → processor 시작 → `restore.dags`와
+  `restore.release`를 기준으로 완료 조건 확인** 순서를 지킨다. 켜 둔 채 링크를 바꾸면 새 코드를 읽은 결과가 이전 릴리스로
+  기록될 수 있다. 확인이 끝나면 `deployment.json` 전체를 `restore` 내용으로 바꾼다. 두 경우 모두 파일은 root 0600을 유지한다.
 - migration 시작 이후 실패: **이전 이미지 자동 rollback을 하지 않는다.** gate·실제 schema·backup·서비스 상태를 확인하고
   필요하면 별도 DB 복구+동일 키 복구+호환 이미지 기동을 검토한다. volume 삭제나 `down -v`는 금지한다.
 - admission 복원/마지막 state 기록 실패: durable `restoring-admission`은 gate가 이미 열렸을 가능성을 뜻한다.
