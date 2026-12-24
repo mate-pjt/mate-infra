@@ -1,0 +1,12 @@
+[Unit]
+Description=Mate API forwarding from Caddy
+After=wg-quick@wg0.service
+PartOf=wg-quick@wg0.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/sbin/mate-api-forward
+RemainAfterExit=yes
+
+[Install]
+WantedBy=wg-quick@wg0.service

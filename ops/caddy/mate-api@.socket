@@ -1,0 +1,11 @@
+[Unit]
+Description=Mate API VPN socket %i
+
+[Socket]
+ListenStream=10.60.0.2:%i
+FreeBind=yes
+IPAddressDeny=any
+IPAddressAllow=10.50.0.209/32
+
+[Install]
+WantedBy=sockets.target

@@ -141,14 +141,35 @@ def test_existing_api_routes_preserved_and_access_only_on_mailpit():
 
 
 @pulumi.runtime.test
-def deploy_mailpit_edge():
+def deploy_mailpit_edge(**kwargs):
     edge = Edge(
         "mailpit-edge",
         context=DeploymentContext(stack="shared", region="ap-northeast-2"),
-        config=edge_config(publish_test_api=True, mailpit_access=access_config()),
+        config=edge_config(publish_test_api=True, mailpit_access=access_config(), **kwargs),
     )
     assert edge.mailpit_url == "https://mailpit.example.com"
     return edge.tunnel_id
+
+
+def test_api_proxy_only_changes_api_dns(pulumi_mocks):
+    deploy_mailpit_edge(publish_prod_api=True, api_proxy_ipv4="192.0.2.1")
+    resources = {r.name: r.inputs for r in pulumi_mocks.resources}
+    for label in ("api", "api-test"):
+        record = resources[f"mailpit-edge-{label}"]
+        assert record["name"] == f"{label}.example.com"
+        assert record["type"] == "A"
+        assert record["content"] == "192.0.2.1"
+        assert record["proxied"] is False
+        assert record["ttl"] == 60
+
+    mailpit = resources["mailpit-edge-mailpit"]
+    assert mailpit["type"] == "CNAME"
+    assert mailpit["proxied"] is True
+    assert mailpit["content"] == "mailpit-edge-tunnel-id.cfargotunnel.com"
+    rules = resources["mailpit-edge-tunnel-config"]["config"]["ingresses"]
+    assert (
+        rules[:2] == tunnel_ingress(edge_config(publish_prod_api=True, publish_test_api=True))[:2]
+    )
 
 
 def test_access_resources_and_tunnel_inputs(pulumi_mocks):

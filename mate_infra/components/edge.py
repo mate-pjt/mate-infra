@@ -123,6 +123,8 @@ class Edge(pulumi.ComponentResource):
             opts=options,
         )
 
+        # 전환 중 기존 DNS 캐시와 롤백을 위해 API Tunnel 경로는 유지한다.
+        tunnel_target = tunnel.id.apply(lambda identifier: f"{identifier}.cfargotunnel.com")
         for rule in rules:
             if "hostname" not in rule:
                 continue
@@ -132,14 +134,16 @@ class Edge(pulumi.ComponentResource):
                 dns_options = pulumi.ResourceOptions(
                     parent=self, depends_on=[mailpit_app, tunnel_configuration]
                 )
+            label = rule["hostname"].split(".")[0]
+            proxy_ip = config.api_proxy_ipv4 if label in ("api", "api-test") else None
             cloudflare.DnsRecord(
-                f"{name}-{rule['hostname'].split('.')[0]}",
+                f"{name}-{label}",
                 zone_id=config.zone_id,
                 name=rule["hostname"],
-                type="CNAME",
-                content=tunnel.id.apply(lambda identifier: f"{identifier}.cfargotunnel.com"),
-                proxied=True,
-                ttl=1,
+                type="A" if proxy_ip else "CNAME",
+                content=proxy_ip or tunnel_target,
+                proxied=proxy_ip is None,
+                ttl=60 if proxy_ip else 1,
                 opts=dns_options,
             )
 
