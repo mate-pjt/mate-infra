@@ -6,3 +6,5 @@ services:
       SPRING_FLYWAY_ENABLED: "true"
       MATE_RUNTIME_MAILPIT_HOST: "10.60.0.2"
       MATE_RUNTIME_MAILPIT_PORT: "1025"
+      # 회사 등록 비동기 작업(서류 판독·국세청 확인·번호 연결 보강·회사 정보 수집)만 테스트 VM에서 실행한다. 나머지 예약 작업은 꺼져 있다.
+      MATE_RUNTIME_COMPANY_REGISTRATION_WORKERS_ENABLED: "true"
