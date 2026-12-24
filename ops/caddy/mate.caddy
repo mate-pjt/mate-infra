@@ -10,3 +10,18 @@ api.mate-bid.com {
         header_up CF-Connecting-IP {remote_host}
     }
 }
+
+mate-bid.com {
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options nosniff
+        X-Frame-Options SAMEORIGIN
+        Referrer-Policy strict-origin-when-cross-origin
+    }
+    reverse_proxy 10.50.0.32:18090
+}
+
+# 백엔드는 https://mate-bid.com에서 온 요청만 허용하므로 www는 넘겨 보낸다.
+www.mate-bid.com {
+    redir https://mate-bid.com{uri} permanent
+}
