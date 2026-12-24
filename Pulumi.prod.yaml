@@ -17,7 +17,7 @@ config:
   database:instanceClass: "db.t4g.micro"
   database:allocatedStorage: "20"
   database:maxAllocatedStorage: "100"
-  database:backupRetentionDays: "1"
+  database:backupRetentionDays: "7"
   database:multiAz: "false"
   database:deletionProtection: "true"
   storage:documentAllowedOrigins:
