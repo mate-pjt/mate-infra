@@ -1,0 +1,82 @@
+#!/bin/bash
+# 운영 화면(mate-web-reference)을 mate-service에 배포한다. mate-dev에서 실행한다.
+#
+# 사용법: deploy-web.sh <origin/main에 있는 커밋>
+#   이미지를 mate-dev에서 만들어 보내고, 새 컨테이너가 정상인지 다른 포트에서 먼저 확인한 뒤 바꾼다.
+#   바꾸는 2~10초 동안 화면 요청이 실패할 수 있다. 새 컨테이너가 뜨지 않으면 이전 이미지로 되돌린다.
+# 되돌리기: deploy-web.sh <이전 커밋>
+set -euo pipefail
+
+REPO=${MATE_WEB_REPO:-$HOME/project/mate/mate-web-reference}
+HOST=${MATE_WEB_HOST:-mate-service}   # local이면 이 컴퓨터에서 연습한다
+[ $# = 1 ] || { sed -n '2,8p' "$0"; exit 2; }
+
+git -C "$REPO" fetch -q origin main
+commit=$(git -C "$REPO" rev-parse --verify "$1^{commit}")
+git -C "$REPO" merge-base --is-ancestor "$commit" origin/main || {
+    echo "origin/main에 없는 커밋은 배포하지 않습니다: $commit" >&2
+    exit 1
+}
+image=mate-web:${commit:0:12}
+
+on_host() { if [ "$HOST" = local ]; then bash -s -- "$@"; else ssh "$HOST" bash -s -- "$@"; fi; }
+
+echo "1/3 이미지 만들기 $image"
+git -C "$REPO" archive "$commit" | docker build -q -t "$image" \
+    --build-arg NEXT_PUBLIC_MATE_API_BASE_URL=https://api.mate-bid.com \
+    --build-arg NEXT_PUBLIC_SITE_URL=https://mate-bid.com -
+
+if [ "$HOST" != local ]; then
+    echo "2/3 $HOST로 보내기"
+    docker save "$image" | gzip -1 | ssh "$HOST" 'gunzip | docker load -q'
+fi
+
+echo "3/3 확인하고 바꾸기"
+on_host "$image" <<'REMOTE'
+set -euo pipefail
+image=$1
+
+start() { # 이름 포트 이미지 재시작정책
+    docker run -d --name "$1" --restart "$4" -p "127.0.0.1:$2:3000" \
+        --memory 1g --cpus 2 --pids-limit 256 --read-only \
+        --tmpfs /tmp --tmpfs /app/.next/cache:uid=1000,gid=1000 \
+        --cap-drop ALL --security-opt no-new-privileges \
+        --log-opt max-size=20m --log-opt max-file=5 "$3" >/dev/null
+}
+healthy() {
+    for _ in $(seq 1 60); do
+        case $(docker inspect -f '{{.State.Health.Status}}' "$1" 2>/dev/null) in
+            healthy) return 0 ;;
+            unhealthy) return 1 ;;
+        esac
+        sleep 1
+    done
+    return 1
+}
+
+exec 9>/tmp/mate-web-deploy.lock
+flock -n 9 || { echo "다른 화면 배포가 진행 중입니다." >&2; exit 1; }
+
+docker rm -f mate-web-candidate >/dev/null 2>&1 || true
+start mate-web-candidate 18091 "$image" no
+if ! healthy mate-web-candidate; then
+    docker logs --tail 20 mate-web-candidate >&2 || true
+    docker rm -f mate-web-candidate >/dev/null
+    echo "새 화면이 뜨지 않아 바꾸지 않았습니다. 지금 화면은 그대로입니다." >&2
+    exit 1
+fi
+docker rm -f mate-web-candidate >/dev/null
+
+previous=$(docker inspect -f '{{.Config.Image}}' mate-web 2>/dev/null || true)
+docker rm -f mate-web >/dev/null 2>&1 || true
+if start mate-web 18090 "$image" unless-stopped && healthy mate-web; then
+    echo "배포 완료: $image (이전: ${previous:-없음})"
+    exit 0
+fi
+docker rm -f mate-web >/dev/null 2>&1 || true
+if [ -n "$previous" ]; then
+    start mate-web 18090 "$previous" unless-stopped
+    echo "새 화면이 멈춰 이전 이미지로 되돌렸습니다: $previous" >&2
+fi
+exit 1
+REMOTE

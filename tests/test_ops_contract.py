@@ -176,3 +176,22 @@ def test_prod_database_app_can_run_flyway_without_admin_role():
     assert "GRANT USAGE, CREATE ON SCHEMA public TO mate_prod_app" in sql
     assert "GRANT CONNECT, CREATE, TEMPORARY ON DATABASE mate_prod TO mate_prod_app" in sql
     assert "DROP ROLE" not in sql
+
+
+def test_public_web_port_never_exposes_airflow():
+    """화면을 공개하는 경로가 mate-service의 Airflow API(18082)를 함께 열지 않는다."""
+    ops = Path(__file__).parents[1] / "ops"
+    prod = (ops.parent / "Pulumi.prod.yaml").read_text()
+    airflow_port = int(re.search(r"mate\.api\.airflow\.base-url: \S+:(\d+)", prod)[1])
+
+    forwarded = re.search(r"for ports in ([\d: ]+); do", (ops / "caddy/vpn-forward.sh").read_text())
+    ranges = [[int(p) for p in part.split(":")] for part in forwarded[1].split()]
+    assert not any(r[0] <= airflow_port <= r[-1] for r in ranges)
+
+    web_port = re.search(
+        r"\nmate-bid\.com \{.*?reverse_proxy \S+:(\d+)",
+        (ops / "caddy/mate.caddy").read_text(),
+        re.S,
+    )[1]
+    assert int(web_port) in {r[0] for r in ranges}
+    assert f"start mate-web {web_port} " in (ops / "web/deploy-web.sh").read_text()
