@@ -85,8 +85,8 @@ if start mate-web 18090 "$image_id" unless-stopped && healthy mate-web; then
     # 이 스크립트가 붙인 이름(커밋-시각)과 라벨이 모두 있는 이미지 가운데 지금 것과 바로 전 것만 남긴다.
     # 실패해도 배포 결과는 바뀌지 않는다.
     docker image ls mate-web --no-trunc --filter label=mate.web.deploy=1 --format '{{.ID}} {{.Repository}}:{{.Tag}}' |
-        awk -v now="$image_id" -v before="$previous" \
-            '$1 != now && $1 != before && $2 ~ /^mate-web:[0-9a-f]{12}-[0-9]{14}$/ { print $2 }' |
+        grep -E ' mate-web:[0-9a-f]{12}-[0-9]{14}$' |
+        awk -v now="$image_id" -v before="$previous" '$1 != now && $1 != before { print $2 }' |
         xargs -r docker rmi >/dev/null || true
     exit 0
 fi
