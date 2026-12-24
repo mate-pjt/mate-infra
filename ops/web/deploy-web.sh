@@ -17,7 +17,8 @@ git -C "$REPO" merge-base --is-ancestor "$commit" origin/main || {
     echo "origin/main에 없는 커밋은 배포하지 않습니다: $commit" >&2
     exit 1
 }
-image=mate-web:${commit:0:12}
+# 같은 커밋을 다시 배포해도 돌고 있는 이미지나 되돌릴 이미지를 덮어쓰지 않게 배포마다 새 이름을 쓴다.
+image=mate-web:${commit:0:12}-$(date +%Y%m%d%H%M%S)
 
 on_host() { if [ "$HOST" = local ]; then bash -s -- "$@"; else ssh "$HOST" bash -s -- "$@"; fi; }
 
@@ -67,16 +68,22 @@ if ! healthy mate-web-candidate; then
 fi
 docker rm -f mate-web-candidate >/dev/null
 
-previous=$(docker inspect -f '{{.Config.Image}}' mate-web 2>/dev/null || true)
+# 처음 배포면 빈 값이다. 조회가 실패하면 여기서 멈춰, 되돌릴 이미지를 모른 채 지금 화면을 지우지 않는다.
+previous=$(docker ps -a --filter 'name=^/mate-web$' --format '{{.Image}}')
 docker rm -f mate-web >/dev/null 2>&1 || true
 if start mate-web 18090 "$image" unless-stopped && healthy mate-web; then
     echo "배포 완료: $image (이전: ${previous:-없음})"
+    # 되돌릴 이미지 하나만 남기고 정리한다. 실패해도 배포 결과는 바뀌지 않는다.
+    docker image ls mate-web --format '{{.Repository}}:{{.Tag}}' |
+        grep -vxF -e "$image" -e "${previous:-$image}" | xargs -r docker rmi >/dev/null || true
     exit 0
 fi
+docker logs --tail 20 mate-web >&2 || true
 docker rm -f mate-web >/dev/null 2>&1 || true
-if [ -n "$previous" ]; then
-    start mate-web 18090 "$previous" unless-stopped
+if [ -n "$previous" ] && start mate-web 18090 "$previous" unless-stopped && healthy mate-web; then
     echo "새 화면이 멈춰 이전 이미지로 되돌렸습니다: $previous" >&2
+else
+    echo "화면이 내려가 있습니다. 되돌리지도 못했으니 바로 확인하세요: docker logs mate-web" >&2
 fi
 exit 1
 REMOTE
