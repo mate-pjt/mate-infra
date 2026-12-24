@@ -69,6 +69,9 @@ flock -n 9 || { echo "다른 화면 배포가 진행 중입니다." >&2; exit 1;
 
 # 이름은 다른 이미지로 바뀔 수 있으니, 확인·전환·되돌리기 모두 고유 ID로 띄운다.
 image_id=$(docker image inspect -f '{{.Id}}' "$image")
+# 나중에 정리할 후보를 지금 정한다. 이 뒤에 다른 배포가 보낸 이미지는 지우지 않는다.
+# 이 이미지로 만든 다른 이미지도 라벨을 물려받으므로 이름까지 함께 본다.
+old_images=$(docker image ls mate-web --no-trunc --filter label=mate.web.deploy=1 --format '{{.ID}} {{.Repository}}:{{.Tag}}')
 
 docker rm -f mate-web-candidate >/dev/null 2>&1 || true
 start mate-web-candidate 18091 "$image_id" no
@@ -88,7 +91,7 @@ docker rm -f mate-web >/dev/null 2>&1 || true
 if start mate-web 18090 "$image_id" unless-stopped && healthy mate-web; then
     echo "배포 완료: $image (이전: ${previous:-없음})"
     # 이 스크립트가 만든 이미지 가운데 지금 것과 바로 전 것만 남긴다. 실패해도 배포 결과는 바뀌지 않는다.
-    docker image ls --no-trunc --filter label=mate.web.deploy=1 --format '{{.ID}} {{.Repository}}:{{.Tag}}' |
+    echo "$old_images" |
         awk -v now="$image_id" -v before="$previous" '$1 != now && $1 != before { print $2 }' |
         xargs -r docker rmi >/dev/null || true
     exit 0
