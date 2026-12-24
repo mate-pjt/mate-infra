@@ -11,6 +11,14 @@ REPO=${MATE_WEB_REPO:-$HOME/project/mate/mate-web-reference}
 HOST=${MATE_WEB_HOST:-mate-service}   # local이면 이 컴퓨터에서 연습한다
 [ $# = 1 ] || { sed -n '2,8p' "$0"; exit 2; }
 
+# 이미지 만들기부터 정리까지 한 번에 한 건만 돈다. 겹치면 상대가 방금 보낸 이미지를 지울 수 있다.
+# -o: 잠금을 자식(ssh 등)에 물려주지 않아, 끝난 뒤 남은 프로세스가 잠금을 붙잡지 않는다.
+if [ -z "${MATE_WEB_DEPLOY_LOCKED:-}" ]; then
+    MATE_WEB_DEPLOY_LOCKED=1 flock -n -o -E 75 /tmp/mate-web-deploy-all.lock "$0" "$@" && exit 0 || code=$?
+    [ "$code" != 75 ] || echo "다른 화면 배포가 진행 중입니다." >&2
+    exit "$code"
+fi
+
 git -C "$REPO" fetch -q origin main
 commit=$(git -C "$REPO" rev-parse --verify "$1^{commit}")
 git -C "$REPO" merge-base --is-ancestor "$commit" origin/main || {
@@ -23,7 +31,7 @@ image=mate-web:${commit:0:12}-$(date +%Y%m%d%H%M%S)
 on_host() { if [ "$HOST" = local ]; then bash -s -- "$@"; else ssh "$HOST" bash -s -- "$@"; fi; }
 
 echo "1/3 이미지 만들기 $image"
-git -C "$REPO" archive "$commit" | docker build -q -t "$image" \
+git -C "$REPO" archive "$commit" | docker build -q -t "$image" --label mate.web.deploy=1 \
     --build-arg NEXT_PUBLIC_MATE_API_BASE_URL=https://api.mate-bid.com \
     --build-arg NEXT_PUBLIC_SITE_URL=https://mate-bid.com -
 
@@ -55,11 +63,15 @@ healthy() {
     return 1
 }
 
+# 연결이 끊겨도 여기서는 계속 돌 수 있어, 배포하는 쪽 잠금과 따로 한 번 더 막는다.
 exec 9>/tmp/mate-web-deploy.lock
 flock -n 9 || { echo "다른 화면 배포가 진행 중입니다." >&2; exit 1; }
 
+# 이름은 다른 이미지로 바뀔 수 있으니, 확인·전환·되돌리기 모두 고유 ID로 띄운다.
+image_id=$(docker image inspect -f '{{.Id}}' "$image")
+
 docker rm -f mate-web-candidate >/dev/null 2>&1 || true
-start mate-web-candidate 18091 "$image" no
+start mate-web-candidate 18091 "$image_id" no
 if ! healthy mate-web-candidate; then
     docker logs --tail 20 mate-web-candidate >&2 || true
     docker rm -f mate-web-candidate >/dev/null
@@ -69,13 +81,16 @@ fi
 docker rm -f mate-web-candidate >/dev/null
 
 # 처음 배포면 빈 값이다. 조회가 실패하면 여기서 멈춰, 되돌릴 이미지를 모른 채 지금 화면을 지우지 않는다.
-previous=$(docker ps -a --filter 'name=^/mate-web$' --format '{{.Image}}')
+previous=
+current=$(docker ps -aq --filter 'name=^/mate-web$')
+if [ -n "$current" ]; then previous=$(docker inspect -f '{{.Image}}' "$current"); fi
 docker rm -f mate-web >/dev/null 2>&1 || true
-if start mate-web 18090 "$image" unless-stopped && healthy mate-web; then
+if start mate-web 18090 "$image_id" unless-stopped && healthy mate-web; then
     echo "배포 완료: $image (이전: ${previous:-없음})"
-    # 되돌릴 이미지 하나만 남기고 정리한다. 실패해도 배포 결과는 바뀌지 않는다.
-    docker image ls mate-web --format '{{.Repository}}:{{.Tag}}' |
-        grep -vxF -e "$image" -e "${previous:-$image}" | xargs -r docker rmi >/dev/null || true
+    # 이 스크립트가 만든 이미지 가운데 지금 것과 바로 전 것만 남긴다. 실패해도 배포 결과는 바뀌지 않는다.
+    docker image ls --no-trunc --filter label=mate.web.deploy=1 --format '{{.ID}} {{.Repository}}:{{.Tag}}' |
+        awk -v now="$image_id" -v before="$previous" '$1 != now && $1 != before { print $2 }' |
+        xargs -r docker rmi >/dev/null || true
     exit 0
 fi
 docker logs --tail 20 mate-web >&2 || true
