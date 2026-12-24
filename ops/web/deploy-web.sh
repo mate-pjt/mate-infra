@@ -28,20 +28,13 @@ git -C "$REPO" merge-base --is-ancestor "$commit" origin/main || {
 # 같은 커밋을 다시 배포해도 돌고 있는 이미지나 되돌릴 이미지를 덮어쓰지 않게 배포마다 새 이름을 쓴다.
 image=mate-web:${commit:0:12}-$(date +%Y%m%d%H%M%S)
 
-on_host() { if [ "$HOST" = local ]; then bash -s -- "$@"; else ssh "$HOST" bash -s -- "$@"; fi; }
-
-echo "1/3 이미지 만들기 $image"
+echo "1/2 이미지 만들기 $image"
 git -C "$REPO" archive "$commit" | docker build -q -t "$image" --label mate.web.deploy=1 \
     --build-arg NEXT_PUBLIC_MATE_API_BASE_URL=https://api.mate-bid.com \
     --build-arg NEXT_PUBLIC_SITE_URL=https://mate-bid.com -
 
-if [ "$HOST" != local ]; then
-    echo "2/3 $HOST로 보내기"
-    docker save "$image" | gzip -1 | ssh "$HOST" 'gunzip | docker load -q'
-fi
-
-echo "3/3 확인하고 바꾸기"
-on_host "$image" <<'REMOTE'
+# 서버에서 도는 부분. 이미지는 표준 입력으로 받는다. read는 끝을 만나면 1을 돌려준다.
+read -r -d '' remote <<'REMOTE' || true
 set -euo pipefail
 image=$1
 
@@ -63,15 +56,14 @@ healthy() {
     return 1
 }
 
-# 연결이 끊겨도 여기서는 계속 돌 수 있어, 배포하는 쪽 잠금과 따로 한 번 더 막는다.
+# 연결이 끊겨도 여기서는 계속 돌 수 있어, 배포하는 쪽 잠금과 따로 막는다.
+# 이미지를 받기 전에 잠가, 앞선 배포의 정리가 끝나기 전에는 새 이미지가 들어오지 않는다.
 exec 9>/tmp/mate-web-deploy.lock
 flock -n 9 || { echo "다른 화면 배포가 진행 중입니다." >&2; exit 1; }
+if [ "$2" = load ]; then gunzip | docker load -q; fi
 
 # 이름은 다른 이미지로 바뀔 수 있으니, 확인·전환·되돌리기 모두 고유 ID로 띄운다.
 image_id=$(docker image inspect -f '{{.Id}}' "$image")
-# 나중에 정리할 후보를 지금 정한다. 이 뒤에 다른 배포가 보낸 이미지는 지우지 않는다.
-# 이 이미지로 만든 다른 이미지도 라벨을 물려받으므로 이름까지 함께 본다.
-old_images=$(docker image ls mate-web --no-trunc --filter label=mate.web.deploy=1 --format '{{.ID}} {{.Repository}}:{{.Tag}}')
 
 docker rm -f mate-web-candidate >/dev/null 2>&1 || true
 start mate-web-candidate 18091 "$image_id" no
@@ -90,9 +82,11 @@ if [ -n "$current" ]; then previous=$(docker inspect -f '{{.Image}}' "$current")
 docker rm -f mate-web >/dev/null 2>&1 || true
 if start mate-web 18090 "$image_id" unless-stopped && healthy mate-web; then
     echo "배포 완료: $image (이전: ${previous:-없음})"
-    # 이 스크립트가 만든 이미지 가운데 지금 것과 바로 전 것만 남긴다. 실패해도 배포 결과는 바뀌지 않는다.
-    echo "$old_images" |
-        awk -v now="$image_id" -v before="$previous" '$1 != now && $1 != before { print $2 }' |
+    # 이 스크립트가 붙인 이름(커밋-시각)과 라벨이 모두 있는 이미지 가운데 지금 것과 바로 전 것만 남긴다.
+    # 실패해도 배포 결과는 바뀌지 않는다.
+    docker image ls mate-web --no-trunc --filter label=mate.web.deploy=1 --format '{{.ID}} {{.Repository}}:{{.Tag}}' |
+        awk -v now="$image_id" -v before="$previous" \
+            '$1 != now && $1 != before && $2 ~ /^mate-web:[0-9a-f]{12}-[0-9]{14}$/ { print $2 }' |
         xargs -r docker rmi >/dev/null || true
     exit 0
 fi
@@ -105,3 +99,10 @@ else
 fi
 exit 1
 REMOTE
+
+echo "2/2 $HOST에서 확인하고 바꾸기"
+if [ "$HOST" = local ]; then
+    bash -c "$remote" -- "$image" keep </dev/null
+else
+    docker save "$image" | gzip -1 | ssh "$HOST" "bash -c $(printf %q "$remote") -- $image load"
+fi
