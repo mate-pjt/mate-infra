@@ -62,6 +62,7 @@ END LOOP;
 END $$;"""
 # 실행 기록 14일치로 계산하면 이 안에 97%가 모두 멈춘다. GitHub 배포 작업의 제한 시간은 75분이다.
 IDLE_SECONDS = 1200
+SQL_SECONDS = 15
 RESUME_ATTEMPTS = 5
 IMAGE_INSPECT = """{"id":{{json .Id}},"os":{{json .Os}},"arch":{{json .Architecture}},
 "digests":{{json .RepoDigests}},"labels":{{json .Config.Labels}}}"""
@@ -303,7 +304,7 @@ class PipelineGate:
             "-d",
             "mate_airflow",
             stdin="SET statement_timeout='10s'; SET lock_timeout='3s';\n" + statement,
-            timeout=15,
+            timeout=SQL_SECONDS,
         ).strip()
 
     def record(self):
@@ -1278,7 +1279,10 @@ class Production:
                 current = gate.pauses()
                 if all(current.get(dag, True) for dag in collecting) and not gate.busy():
                     return True
-                gate.pause_finished(collecting)
+                # 도중에 끊긴 SQL은 서버에서 마저 돌아, 다시 켠 DAG를 뒤늦게 멈출 수 있다.
+                # 끝까지 기다릴 시간이 남았을 때만 멈춘다.
+                if self.timeout(SQL_SECONDS) == SQL_SECONDS:
+                    gate.pause_finished(collecting)
             except StageExpired:
                 pass
             return False

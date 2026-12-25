@@ -385,7 +385,9 @@ maintenance는 이미지 pull/Compose 검증과 read-only probe를 먼저 완료
 `DEFERRED_BUSY`/exit 2로 보류한다. 기다리는 중 오류가 나도 DAG는 다시 켠다.
 배포에 성공하면 새 scheduler의 heartbeat를 확인한 뒤 그 DAG만 다시 켜고 `owned_pauses`를 비운다.
 원래 pause돼 있던 DAG는 건드리지 않는다. gate를 닫은 뒤 실패하면 DAG를 자동으로 켜지 않는다.
-gate가 열리고 scheduler가 정상인 것을 확인한 다음 `owned_pauses`의 DAG만 켠다. 원자 full gate 설치 후 기존 scheduler의 정확한
+gate가 열리고 scheduler가 정상인 것을 확인한 다음 `owned_pauses`의 DAG만 켠다.
+
+모두 멈추면 원자 full gate를 설치하고, 기존 scheduler의 정확한
 ID/image/StartedAt/PID/RestartCount를 재확인하고 restart를 끈 뒤 TERM한다. 90초 안에
 exit 0·OOM=false·PID 0을 확인하고 durable 정상 종료 receipt를 남겨야 HTTP를 바꿀 수 있다.
 먼저 crash/restart한 scheduler는 배포자가 정상 종료한 것으로 인정하지 않는다.

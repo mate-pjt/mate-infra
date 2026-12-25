@@ -840,6 +840,22 @@ def test_idle_query_cut_off_by_the_wait_budget_defers_instead_of_failing(scenari
     assert p.journal.read()["phase"] == "deferred-busy"
 
 
+def test_nothing_is_paused_when_the_statement_could_be_cut_off(scenario, monkeypatch):
+    """끊긴 SQL이 서버에서 마저 돌면 다시 켠 DAG를 뒤늦게 멈춘다. 그럴 수 있는 때는 보내지 않는다."""
+    p, gate, _, args = scenario
+    clock = [0.0]
+    monkeypatch.setattr(m.time, "monotonic", lambda: clock[0])
+
+    def pauses():
+        if p.journal.value and p.journal.value["phase"] == "waiting-idle":
+            clock[0] = m.IDLE_SECONDS - m.SQL_SECONDS + 1
+        return gate.dags.copy()
+
+    monkeypatch.setattr(gate, "pauses", pauses)
+    assert p.maintenance(*args) == "DEFERRED_BUSY"
+    assert "pause" not in gate.events
+
+
 def test_idle_query_timeout_with_wait_budget_left_still_stops_the_deploy(scenario, monkeypatch):
     """대기 시간이 남았는데 조회가 15초를 넘기면 원인을 모르므로 지금처럼 멈추고 기록을 남긴다."""
     p, gate, _, args = scenario
