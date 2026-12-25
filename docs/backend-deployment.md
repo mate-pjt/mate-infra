@@ -377,9 +377,18 @@ label 누락을 rolling으로 해석하지 않는다. prod wrapper와 sudoers는
 한 인자만 받는다. MAT-269 작성 당시 test는 rolling 경로였다. 현재 test는 MAT-276
 전용 전환을 사용하며 prod ledger/probe/admission을 읽지 않는다.
 
-maintenance는 이미지 pull/Compose 검증과 read-only probe를 먼저 완료하고 최대 600초
-자연 idle을 기다린다. 계속 busy면 기존 서버·HTTP route·gate·DAG pause를 유지하며
-`DEFERRED_BUSY`/exit 2로 보류한다. 원자 full gate 설치 후 기존 scheduler의 정확한
+maintenance는 이미지 pull/Compose 검증과 read-only probe를 먼저 완료한 뒤, 켜져 있던 DAG를
+실행이 끝나는 대로 하나씩 pause하며 최대 1200초(`IDLE_SECONDS`) 동안 모두 멈추기를 기다린다.
+실행 중인 DAG는 pause하지 않는다. pause하면 그 실행이 '진행 중'으로 남아 idle이 되지 않기 때문이다.
+멈출 DAG 목록은 pause하기 전에 `prod-maintenance.json`의 `owned_pauses`에 기록한다.
+시간 안에 못 멈추면 기존 서버·HTTP route·gate를 유지하고 그 DAG를 다시 켠 뒤
+`DEFERRED_BUSY`/exit 2로 보류한다. 기다리는 중 오류가 나도 gate가 처음 그대로면 DAG를 다시 켠다.
+기다리는 동안 운영자가 목록의 DAG를 손으로 pause해도 배포가 다시 켜므로, 배포가 끝난 뒤에 pause한다.
+배포에 성공하면 새 scheduler의 heartbeat를 확인한 뒤 그 DAG만 다시 켜고 `owned_pauses`를 비운다.
+원래 pause돼 있던 DAG는 건드리지 않는다. gate를 닫은 뒤 실패하면 DAG를 자동으로 켜지 않는다.
+gate가 열리고 scheduler가 정상인 것을 확인한 다음 `owned_pauses`의 DAG만 켠다.
+
+모두 멈추면 원자 full gate를 설치하고, 기존 scheduler의 정확한
 ID/image/StartedAt/PID/RestartCount를 재확인하고 restart를 끈 뒤 TERM한다. 90초 안에
 exit 0·OOM=false·PID 0을 확인하고 durable 정상 종료 receipt를 남겨야 HTTP를 바꿀 수 있다.
 먼저 crash/restart한 scheduler는 배포자가 정상 종료한 것으로 인정하지 않는다.
