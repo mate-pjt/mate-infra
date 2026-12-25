@@ -113,7 +113,7 @@ def test_prepared_image_identity_is_verified(field, value):
 @pytest.fixture
 def helper(monkeypatch):
     monkeypatch.setattr(deploy, "root_path", lambda *a, **k: None)
-    monkeypatch.setattr(deploy, "wait_until", lambda predicate, timeout: predicate())
+    monkeypatch.setattr(deploy, "wait_until", lambda predicate, timeout, interval: predicate())
     return deploy
 
 
@@ -514,12 +514,30 @@ class FakeGate:
         self.race = False
         self.unknown_close = False
         self.fail_open = False
+        self.dags = {"paused": True, "unpaused": False}
 
     def identity(self):
         return copy.deepcopy(self.current)
 
     def pauses(self):
-        return {"paused": True, "unpaused": False}
+        return self.dags.copy()
+
+    def names(self, dags):
+        assert self.journal.value is None
+
+    def pause_finished(self, dags):
+        """실제 SQL처럼 실행이 끝난 것만 멈춘다. 멈추기 전에 다시 켤 목록이 기록돼 있어야 한다."""
+        journal = self.journal.read()
+        assert journal["phase"] == "waiting-idle" and journal["owned_pauses"] == dags
+        if not self.active:
+            self.events.append("pause")
+            self.dags |= dict.fromkeys(dags, True)
+
+    def resume(self, dags):
+        assert self.guard
+        assert not dags or not self.current["triggers"]
+        self.events.append("resume")
+        self.dags |= dict.fromkeys(dags, False)
 
     def busy(self):
         return self.active
@@ -624,7 +642,9 @@ def scenario(production, monkeypatch):
     )
     monkeypatch.setattr(p, "pipeline_metadata_ready", lambda *a: None)
     monkeypatch.setattr(
-        deploy, "wait_until", lambda predicate, timeout: any(predicate() for _ in range(3))
+        deploy,
+        "wait_until",
+        lambda predicate, timeout, interval: any(predicate() for _ in range(3)),
     )
     heartbeat_count = 0
 
@@ -746,7 +766,8 @@ def test_maintenance_orders_stop_post_stop_probe_start_then_owned_open(scenario)
         "scheduler-policy-restored",
         "ready",
     ]
-    assert gate.events == ["fence", "close", "open", "restore-record"]
+    assert gate.events == ["fence", "pause", "close", "open", "resume", "restore-record"]
+    assert gate.dags == {"paused": True, "unpaused": False}
     assert state["routes"]["test"] == "test_green"
     assert p.journal.read()["owned_pauses"] == []
     assert p.journal.read()["pauses_before"] == {"paused": True, "unpaused": False}
@@ -762,7 +783,38 @@ def test_busy_deferral_keeps_server_routes_and_gate_unchanged(scenario, race):
     assert state["running"] and not state["candidate"]
     assert state["routes"] == args[-1]
     assert gate.current["triggers"] == [] and not gate.guard
+    assert gate.dags == {"paused": True, "unpaused": False}
     assert p.journal.read()["phase"] == "deferred-busy"
+    assert p.journal.read()["owned_pauses"] == []
+
+
+def test_deploy_waits_until_running_collection_finishes_and_is_paused(scenario):
+    """돌고 있는 수집은 끝까지 두고, 끝난 뒤 멈춘 다음에만 서버를 바꾼다."""
+    p, gate, _, args = scenario
+    gate.active = True
+    polls = []
+    pause = gate.pause_finished
+
+    def finish_on_second_poll(dags):
+        polls.append(gate.dags["unpaused"])
+        gate.active = len(polls) < 2
+        pause(dags)
+
+    gate.pause_finished = finish_on_second_poll
+    assert p.maintenance(*args) == "DEPLOYED"
+    assert polls == [False, False]
+    assert gate.events.index("pause") < gate.events.index("close")
+    assert gate.dags == {"paused": True, "unpaused": False}
+
+
+def test_failure_after_closing_the_gate_keeps_the_list_of_paused_dags(scenario):
+    """gate를 닫은 뒤에 멈추면 자동으로 켜지 않고, 다시 켤 목록을 기록에 남긴다."""
+    p, gate, state, args = scenario
+    state["fail_start"] = True
+    with pytest.raises(RuntimeError):
+        p.maintenance(*args)
+    assert "resume" not in gate.events
+    assert p.journal.read()["owned_pauses"] == ["unpaused"]
 
 
 def test_idle_query_cut_off_by_the_wait_budget_defers_instead_of_failing(scenario, monkeypatch):
@@ -779,11 +831,10 @@ def test_idle_query_cut_off_by_the_wait_budget_defers_instead_of_failing(scenari
     monkeypatch.setattr(m.subprocess, "run", run)
 
     def busy():
-        clock[0] = 599.9
+        clock[0] = m.IDLE_SECONDS - 0.1
         production_command("exec", "metadata", "psql", timeout=15)
 
     gate.busy = busy
-    monkeypatch.setattr(deploy, "wait_until", lambda predicate, timeout: predicate())
     assert p.maintenance(*args) == "DEFERRED_BUSY"
     assert state["running"] and not state["candidate"] and not gate.guard
     assert p.journal.read()["phase"] == "deferred-busy"
@@ -807,12 +858,59 @@ def test_idle_query_timeout_with_wait_budget_left_still_stops_the_deploy(scenari
         production_command("exec", "metadata", "psql", timeout=15)
 
     gate.busy = busy
-    monkeypatch.setattr(deploy, "wait_until", lambda predicate, timeout: predicate())
     with pytest.raises(RuntimeError, match="Command outcome unknown") as failure:
         p.maintenance(*args)
     assert not isinstance(failure.value, m.StageExpired)
     assert clock[0] == 115
     assert p.journal.read()["phase"] == "waiting-idle"
+    assert gate.events[-1] == "resume"
+    assert gate.dags == {"paused": True, "unpaused": False}
+
+
+@pytest.fixture
+def sql_gate(monkeypatch):
+    """PipelineGate의 SQL만 본다. 기록·Docker는 쓰지 않는다."""
+    gate = object.__new__(m.PipelineGate)
+    gate.module = SimpleNamespace(DAG_ID=m.re.compile(r"[A-Za-z0-9_.-]{1,250}"))
+    gate.sent = []
+    gate.failures = 0
+
+    def sql(statement):
+        gate.sent.append(statement)
+        if len(gate.sent) <= gate.failures:
+            raise RuntimeError("lock timeout")
+        return ""
+
+    gate.sql = sql
+    return gate
+
+
+def test_resume_retries_lock_conflicts_and_touches_only_the_listed_dags(sql_gate):
+    sql_gate.failures = 2
+    sql_gate.resume(["a", "b.c"])
+    assert (
+        sql_gate.sent == ["UPDATE public.dag SET is_paused=false WHERE dag_id IN ('a','b.c');"] * 3
+    )
+
+
+def test_resume_gives_up_after_the_last_attempt(sql_gate):
+    sql_gate.failures = m.RESUME_ATTEMPTS
+    with pytest.raises(RuntimeError, match="lock timeout"):
+        sql_gate.resume(["a"])
+    assert len(sql_gate.sent) == m.RESUME_ATTEMPTS
+
+
+def test_no_sql_is_sent_when_there_is_nothing_to_pause(sql_gate):
+    sql_gate.pause_finished([])
+    sql_gate.resume([])
+    assert sql_gate.sent == []
+
+
+def test_unexpected_dag_name_never_reaches_sql(sql_gate):
+    for call in (sql_gate.pause_finished, sql_gate.resume):
+        with pytest.raises(RuntimeError, match="Unexpected DAG identifier"):
+            call(["x'); DROP TABLE dag; --"])
+    assert sql_gate.sent == []
 
 
 def test_original_closed_gate_is_never_reinstalled_or_opened(scenario):
@@ -1150,7 +1248,7 @@ def test_busy_budget_expiry_does_not_issue_an_expired_final_query(production, mo
     monkeypatch.setattr(m.time, "monotonic", lambda: clock[0])
     polls = []
 
-    def wait(predicate, timeout):
+    def wait(predicate, timeout, interval):
         assert timeout == 600
         assert predicate() is False
         clock[0] = 600
