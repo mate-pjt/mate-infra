@@ -224,6 +224,7 @@ def test_writer_inventory_ignores_process_that_exits_while_reading(inventory_fix
     "cgroup",
     [
         container_cgroup("f" * 64),
+        container_cgroup("d" * 64),
         "0::/user.slice/docker-" + "e" * 64 + ".scope\n",
         "0::/system.slice/docker-" + "e" * 64 + ".scope.service\n",
         "",
@@ -232,6 +233,7 @@ def test_writer_inventory_ignores_process_that_exits_while_reading(inventory_fix
 def test_writer_inventory_rejects_process_outside_checked_containers(inventory_fixture, cgroup):
     f = inventory_fixture
     f.containers.append(inventory_container(id="e" * 64))
+    f.containers.append(inventory_container(id="d" * 64, running=False, pid=0))
     f.top_output["e" * 64] = "PID\n101\n"
     f.processes.append(f.process(150, 10001, "java", cgroup))
     with pytest.raises(RuntimeError, match="Unmanaged runtime process"):
