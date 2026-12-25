@@ -131,17 +131,21 @@ def inventory_fixture(production, monkeypatch):
     top_calls = []
 
     class Process:
-        def __init__(self, pid, uid, comm):
+        def __init__(self, pid, uid, comm, cgroup="0::/system.slice/ssh.service\n"):
             self.name = str(pid)
             self.uid = uid
-            self.comm = comm
+            self.files = {"comm": comm, "cgroup": cgroup}
 
         def stat(self):
             return SimpleNamespace(st_uid=self.uid)
 
         def __truediv__(self, name):
-            assert name == "comm"
-            return SimpleNamespace(read_text=lambda: self.comm)
+            def read_text():
+                if isinstance(self.files[name], Exception):
+                    raise self.files[name]
+                return self.files[name]
+
+            return SimpleNamespace(read_text=read_text)
 
     def command(*args):
         assert args[0] == "top" and args[2:] == ("-eo", "pid")
@@ -189,6 +193,51 @@ def test_writer_inventory_accepts_named_user_container_processes(inventory_fixtu
     f.production.writer_inventory({})
 
     assert f.top_calls == ["other-id"]
+
+
+def container_cgroup(container_id):
+    return f"0::/system.slice/docker-{container_id}.scope\n"
+
+
+def test_writer_inventory_accepts_healthcheck_started_after_top(inventory_fixture):
+    """컨테이너 상태 점검은 top으로 목록을 읽은 뒤에도 잠깐 떴다 사라진다."""
+    f = inventory_fixture
+    f.containers.append(inventory_container(id="e" * 64))
+    f.top_output["e" * 64] = "PID\n101\n"
+    f.processes.append(f.process(150, 10001, "runc:[2:INIT]", container_cgroup("e" * 64)))
+
+    f.production.writer_inventory({})
+
+
+@pytest.mark.parametrize("file", ["comm", "cgroup"])
+@pytest.mark.parametrize("error", [FileNotFoundError, ProcessLookupError])
+def test_writer_inventory_ignores_process_that_exits_while_reading(inventory_fixture, file, error):
+    f = inventory_fixture
+    process = f.process(150, 10001, "curl")
+    process.files[file] = error()
+    f.processes.append(process)
+
+    f.production.writer_inventory({})
+
+
+@pytest.mark.parametrize(
+    "cgroup",
+    [
+        container_cgroup("f" * 64),
+        container_cgroup("d" * 64),
+        "0::/user.slice/docker-" + "e" * 64 + ".scope\n",
+        "0::/system.slice/docker-" + "e" * 64 + ".scope.service\n",
+        "",
+    ],
+)
+def test_writer_inventory_rejects_process_outside_checked_containers(inventory_fixture, cgroup):
+    f = inventory_fixture
+    f.containers.append(inventory_container(id="e" * 64))
+    f.containers.append(inventory_container(id="d" * 64, running=False, pid=0))
+    f.top_output["e" * 64] = "PID\n101\n"
+    f.processes.append(f.process(150, 10001, "java", cgroup))
+    with pytest.raises(RuntimeError, match="Unmanaged runtime process"):
+        f.production.writer_inventory({})
 
 
 @pytest.mark.parametrize("uid,comm", [(10001, "worker"), (1000, "java")])

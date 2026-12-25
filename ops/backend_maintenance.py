@@ -20,6 +20,7 @@ PIPELINES_STATE = Path("/var/lib/mate-pipelines")
 TERMINAL_PHASES = {"complete", "deferred-busy"}
 SOURCE = "https://github.com/mate-pjt/mate-backend"
 ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/root", "LC_ALL": "C"}
+CONTAINER_SCOPE = re.compile(r"0::/system\.slice/docker-([0-9a-f]{64})\.scope(?:/|\n)")
 
 # A full gate with a different function, owner, trigger, or transaction identity
 # is not this operation's gate. OIDs alone do not detect CREATE OR REPLACE.
@@ -616,15 +617,22 @@ class Production:
                         prod[info["id"]] = info["image_id"]
         if prod != expected:
             raise RuntimeError("Active prod writer inventory differs from adopted slots.")
+        # 위에서 하나라도 잘못된 컨테이너가 있으면 멈췄으므로, 실행 중인 것은 모두 확인한 컨테이너다.
+        checked = {info["id"] for info in containers if info["running"]}
         for process in Path("/proc").iterdir():
             if not process.name.isdigit():
                 continue
             try:
                 uid = process.stat().st_uid
                 comm = (process / "comm").read_text().strip()
-            except FileNotFoundError:
+                if (uid != 10001 and comm != "java") or int(process.name) in permitted_pids:
+                    continue
+                # 컨테이너 상태 점검은 top으로 목록을 읽은 뒤에도 잠깐 떴다 사라진다.
+                # 확인한 컨테이너의 프로세스인지 cgroup으로 가리고, 모르는 형식이면 거부한다.
+                scope = CONTAINER_SCOPE.match((process / "cgroup").read_text())
+            except (FileNotFoundError, ProcessLookupError):
                 continue
-            if (uid == 10001 or comm == "java") and int(process.name) not in permitted_pids:
+            if scope is None or scope.group(1) not in checked:
                 raise RuntimeError("Unmanaged runtime process; review writer topology.")
 
     def backend_identity(self, slot, image, image_id, container_id=None):
