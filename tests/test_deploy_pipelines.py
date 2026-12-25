@@ -1136,13 +1136,20 @@ def test_postgres_backend_deploy_pauses_only_finished_dags(metadata_pg):
         "INSERT INTO dag_run VALUES (1,'success','done'),(2,'running','running'),"
         "(3,'queued','raced'),(4,'failed','locked');"
     )
-    statement = "SET statement_timeout='10s'; SET lock_timeout='3s';\n" + (
-        backend_maintenance.PAUSE_FINISHED_SQL.format(names="'done','running','raced','locked'")
-    )
+
+    def pause(seconds=60):
+        return "SET statement_timeout='10s'; SET lock_timeout='3s';\n" + (
+            backend_maintenance.PAUSE_FINISHED_SQL.format(
+                names="'done','running','raced','locked'", until=int(time.time()) + seconds
+            )
+        )
 
     def paused():
         return sql("SELECT string_agg(dag_id, ',' ORDER BY dag_id) FROM dag WHERE is_paused;")
 
+    # 정한 시각이 지난 뒤에 도는 SQL은 아무것도 바꾸지 않는다.
+    sql(pause(seconds=-1))
+    assert paused().stdout.strip() == "operator,raced"
     # scheduler가 행을 잡고 있어도 기다리거나 실패하지 않고 나머지를 처리한다.
     holder = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
@@ -1151,18 +1158,18 @@ def test_postgres_backend_deploy_pauses_only_finished_dags(metadata_pg):
         )
         holder.stdin.flush()
         assert holder.stdout.readline().strip() == "held"
-        sql(statement)
+        sql(pause())
         assert paused().stdout.strip() == "done,operator"
     finally:
         holder.stdin.close()
         holder.wait(timeout=10)
-    sql(statement)
+    sql(pause())
     assert paused().stdout.strip() == "done,locked,operator"
     # 끝나는 순간을 기다렸다가 멈춘다.
     finish = subprocess.Popen(args, stdin=subprocess.PIPE, text=True)
     finish.stdin.write("SELECT pg_sleep(1); UPDATE dag_run SET state='success';\n")
     finish.stdin.close()
-    sql(statement)
+    sql(pause())
     finish.wait(timeout=10)
     assert paused().stdout.strip() == "done,locked,operator,raced,running"
 

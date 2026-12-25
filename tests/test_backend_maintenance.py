@@ -841,10 +841,11 @@ def test_idle_query_cut_off_by_the_wait_budget_defers_instead_of_failing(scenari
 
 
 def test_nothing_is_paused_when_the_statement_could_be_cut_off(scenario, monkeypatch):
-    """끊긴 SQL이 서버에서 마저 돌면 다시 켠 DAG를 뒤늦게 멈춘다. 그럴 수 있는 때는 보내지 않는다."""
+    """끝까지 기다릴 시간이 없으면 멈추는 SQL을 보내지 않고, 쉬면서 조회만 한다."""
     p, gate, _, args = scenario
-    clock = [0.0]
+    clock, sleeps = [0.0], []
     monkeypatch.setattr(m.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(m.time, "sleep", sleeps.append)
 
     def pauses():
         if p.journal.value and p.journal.value["phase"] == "waiting-idle":
@@ -854,6 +855,37 @@ def test_nothing_is_paused_when_the_statement_could_be_cut_off(scenario, monkeyp
     monkeypatch.setattr(gate, "pauses", pauses)
     assert p.maintenance(*args) == "DEFERRED_BUSY"
     assert "pause" not in gate.events
+    assert sleeps == [2, 2, 2]
+
+
+def test_waiting_rests_between_polls_when_every_dag_was_already_paused(scenario, monkeypatch):
+    p, gate, _, args = scenario
+    sleeps = []
+    monkeypatch.setattr(m.time, "sleep", sleeps.append)
+    gate.dags["unpaused"] = True
+    gate.active = True
+    assert p.maintenance(*args) == "DEFERRED_BUSY"
+    assert sleeps == [2, 2, 2]
+    assert gate.dags == {"paused": True, "unpaused": True}
+
+
+@pytest.mark.parametrize("gate_closed", [False, True])
+def test_broken_answer_after_a_pause_resumes_only_under_the_original_gate(scenario, gate_closed):
+    """일부를 멈춘 뒤 깨진 응답을 받으면 다시 켠다. 그 사이 gate가 바뀌었으면 목록만 남긴다."""
+    p, gate, _, args = scenario
+
+    def busy():
+        assert gate.dags["unpaused"]
+        if gate_closed:
+            gate.current = {**gate.current, "triggers": ["someone-else"]}
+        return m.strict_json("")
+
+    gate.busy = busy
+    with pytest.raises(RuntimeError if gate_closed else ValueError):
+        p.maintenance(*args)
+    assert gate.dags == {"paused": True, "unpaused": gate_closed}
+    assert p.journal.read()["phase"] == "waiting-idle"
+    assert p.journal.read()["owned_pauses"] == ["unpaused"]
 
 
 def test_idle_query_timeout_with_wait_budget_left_still_stops_the_deploy(scenario, monkeypatch):
@@ -914,6 +946,14 @@ def test_resume_gives_up_after_the_last_attempt(sql_gate):
     with pytest.raises(RuntimeError, match="lock timeout"):
         sql_gate.resume(["a"])
     assert len(sql_gate.sent) == m.RESUME_ATTEMPTS
+
+
+def test_pause_statement_expires_before_its_command_can_be_cut_off(sql_gate, monkeypatch):
+    monkeypatch.setattr(m.time, "time", lambda: 1000.9)
+    sql_gate.pause_finished(["a"])
+    assert f"to_timestamp({1000 + m.PAUSE_SECONDS})" in sql_gate.sent[0]
+    lock_timeout = 3
+    assert m.PAUSE_SECONDS + lock_timeout < m.SQL_SECONDS
 
 
 def test_no_sql_is_sent_when_there_is_nothing_to_pause(sql_gate):

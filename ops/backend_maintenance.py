@@ -49,8 +49,11 @@ FROM public.dag;"""
 # 멈추는 순간 새 실행이 생긴 DAG는 다시 켜서 끝까지 돌게 한다. 실행 사이의 틈이 1초도 안 되는
 # DAG가 있어 0.1초마다 보고, 바꾼 것이 있으면 바로 끝내 scheduler가 볼 수 있게 한다.
 # scheduler가 잡고 있는 행은 기다리지 않고 다음 차례에 다시 본다.
+# 명령이 끊겨도 SQL은 서버에서 마저 돈다. 정한 시각이 지나면 아무것도 바꾸지 않아,
+# 배포가 다시 켠 DAG를 뒤늦게 멈추지 못한다.
 PAUSE_FINISHED_SQL = """DO $$ BEGIN
 FOR i IN 1..50 LOOP
+ EXIT WHEN clock_timestamp() >= to_timestamp({until});
  UPDATE public.dag SET is_paused = NOT is_paused WHERE dag_id IN (
   SELECT d.dag_id FROM public.dag d
   WHERE d.dag_id IN ({names}) AND d.is_paused = (d.dag_id IN (
@@ -63,6 +66,8 @@ END $$;"""
 # 실행 기록 14일치로 계산하면 이 안에 97%가 모두 멈춘다. GitHub 배포 작업의 제한 시간은 75분이다.
 IDLE_SECONDS = 1200
 SQL_SECONDS = 15
+# 이 시각까지 시작한 변경은 잠금 대기 3초를 더해도 명령이 끊기기(SQL_SECONDS) 전에 끝난다.
+PAUSE_SECONDS = 10
 RESUME_ATTEMPTS = 5
 IMAGE_INSPECT = """{"id":{{json .Id}},"os":{{json .Os}},"arch":{{json .Architecture}},
 "digests":{{json .RepoDigests}},"labels":{{json .Config.Labels}}}"""
@@ -334,7 +339,8 @@ class PipelineGate:
     def pause_finished(self, dags):
         """배포가 멈추기로 한 DAG 중 실행이 끝난 것만 멈춘다. 바뀔 때까지 최대 5초 지켜본다."""
         if dags:
-            self.sql(PAUSE_FINISHED_SQL.format(names=self.names(dags)))
+            until = int(time.time()) + PAUSE_SECONDS
+            self.sql(PAUSE_FINISHED_SQL.format(names=self.names(dags), until=until))
 
     def resume(self, dags):
         """배포가 멈추기로 한 DAG만 다시 켠다. 닫힌 gate 아래에서는 부르지 않는다.
@@ -1279,10 +1285,11 @@ class Production:
                 current = gate.pauses()
                 if all(current.get(dag, True) for dag in collecting) and not gate.busy():
                     return True
-                # 도중에 끊긴 SQL은 서버에서 마저 돌아, 다시 켠 DAG를 뒤늦게 멈출 수 있다.
-                # 끝까지 기다릴 시간이 남았을 때만 멈춘다.
-                if self.timeout(SQL_SECONDS) == SQL_SECONDS:
+                # 멈추는 SQL은 안에서 최대 5초를 지켜본다. 도중에 끊길 수 있으면 보내지 않고 쉰다.
+                if collecting and self.timeout(SQL_SECONDS) == SQL_SECONDS:
                     gate.pause_finished(collecting)
+                else:
+                    time.sleep(self.timeout(2))
             except StageExpired:
                 pass
             return False
@@ -1290,9 +1297,9 @@ class Production:
         try:
             with self.stage(IDLE_SECONDS):
                 idle = self.wait_until(pipelines_idle, IDLE_SECONDS, interval=0)
-        except RuntimeError:
-            # 아직 gate를 닫지 않았다. 배포는 멈추더라도 수집까지 멈춘 채 두지 않는다.
-            gate.resume(collecting)
+        except Exception:
+            # 배포는 멈추더라도 수집까지 멈춘 채 두지 않는다.
+            self.resume_collection(gate, original_gate)
             raise
         if not idle:
             return self.defer(gate, original_gate, routes, old, pipeline_ids)
@@ -1402,10 +1409,14 @@ class Production:
             self.journal.write("complete", result="DEPLOYED")
         return "DEPLOYED"
 
-    def defer(self, gate, original_gate, routes, old, pipeline_ids):
+    def resume_collection(self, gate, original_gate):
+        """gate가 처음 그대로일 때만 켠다. 확인할 수 없으면 켤 목록을 기록에 남긴 채 멈춘다."""
         if gate.identity() != original_gate:
-            raise RuntimeError("Cannot prove unchanged gate after busy deferral.")
+            raise RuntimeError("Cannot prove unchanged gate; collection stays paused.")
         gate.resume(self.journal.value["owned_pauses"])
+
+    def defer(self, gate, original_gate, routes, old, pipeline_ids):
+        self.resume_collection(gate, original_gate)
         self.routes(routes)
         self.writer_inventory({old["id"]: old["image_id"]})
         self.pipeline_ready(gate, pipeline_ids)

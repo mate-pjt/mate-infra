@@ -81,6 +81,9 @@ floor, scheduler의 원래/현재 restart 정책과 StartedAt/RestartCount, 정�
 있으므로 다시 close/stop/old rollback하지 않는다. secret/env/업무 payload나 전체 로그를
 인수 기록에 복사하지 않고 필요한 상태 marker만 남긴다.
 
+`owned_pauses`가 비어 있지 않으면 배포가 멈춘 수집 DAG가 아직 꺼져 있을 수 있다. gate가 열리고
+scheduler가 정상인 것을 확인한 뒤 그 목록의 DAG만 다시 켠다. 목록에 없는 DAG는 원래 꺼져 있던 것이다.
+
 `scheduler-term-intent` 이후에도 exit 1/137·OOM·실행 변경·미확정 결과는 정상 종료가 아니다.
 `scheduler-start-intent` 이후에는 수집이 재개됐을 수 있다. scheduler나 old Backend를 자동으로
 다시 시작하거나 gate를 다시 닫지 않는다. `scheduler-restart-restored`도 ledger/Pipelines 기록과

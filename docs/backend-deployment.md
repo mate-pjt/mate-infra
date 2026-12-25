@@ -382,7 +382,8 @@ maintenance는 이미지 pull/Compose 검증과 read-only probe를 먼저 완료
 실행 중인 DAG는 pause하지 않는다. pause하면 그 실행이 '진행 중'으로 남아 idle이 되지 않기 때문이다.
 멈출 DAG 목록은 pause하기 전에 `prod-maintenance.json`의 `owned_pauses`에 기록한다.
 시간 안에 못 멈추면 기존 서버·HTTP route·gate를 유지하고 그 DAG를 다시 켠 뒤
-`DEFERRED_BUSY`/exit 2로 보류한다. 기다리는 중 오류가 나도 DAG는 다시 켠다.
+`DEFERRED_BUSY`/exit 2로 보류한다. 기다리는 중 오류가 나도 gate가 처음 그대로면 DAG를 다시 켠다.
+기다리는 동안 운영자가 목록의 DAG를 손으로 pause해도 배포가 다시 켜므로, 배포가 끝난 뒤에 pause한다.
 배포에 성공하면 새 scheduler의 heartbeat를 확인한 뒤 그 DAG만 다시 켜고 `owned_pauses`를 비운다.
 원래 pause돼 있던 DAG는 건드리지 않는다. gate를 닫은 뒤 실패하면 DAG를 자동으로 켜지 않는다.
 gate가 열리고 scheduler가 정상인 것을 확인한 다음 `owned_pauses`의 DAG만 켠다.
