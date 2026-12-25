@@ -1140,7 +1140,7 @@ def test_postgres_backend_deploy_pauses_only_finished_dags(metadata_pg):
     def pause(seconds=60):
         return "SET statement_timeout='10s'; SET lock_timeout='3s';\n" + (
             backend_maintenance.PAUSE_FINISHED_SQL.format(
-                names="'done','running','raced','locked'", until=int(time.time()) + seconds
+                names="'done','running','raced','locked'", until=time.time() + seconds
             )
         )
 
@@ -1152,7 +1152,7 @@ def test_postgres_backend_deploy_pauses_only_finished_dags(metadata_pg):
     assert paused().stdout.strip() == "operator,raced"
     # 시각 전에 시작했어도 바꾸는 사이에 지나면 되돌린다.
     blocker = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    blocker.stdin.write("BEGIN; LOCK TABLE dag; SELECT 'held'; SELECT pg_sleep(2.5); COMMIT;\n")
+    blocker.stdin.write("BEGIN; LOCK TABLE dag; SELECT 'held'; SELECT pg_sleep(2.8); COMMIT;\n")
     blocker.stdin.close()
     assert blocker.stdout.readline().strip() == "held"
     late = sql(pause(seconds=2), check=False)
