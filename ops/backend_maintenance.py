@@ -49,8 +49,8 @@ FROM public.dag;"""
 # 멈추는 순간 새 실행이 생긴 DAG는 다시 켜서 끝까지 돌게 한다. 실행 사이의 틈이 1초도 안 되는
 # DAG가 있어 0.1초마다 보고, 바꾼 것이 있으면 바로 끝내 scheduler가 볼 수 있게 한다.
 # scheduler가 잡고 있는 행은 기다리지 않고 다음 차례에 다시 본다.
-# 명령이 끊겨도 SQL은 서버에서 마저 돈다. 정한 시각이 지나면 아무것도 바꾸지 않아,
-# 배포가 다시 켠 DAG를 뒤늦게 멈추지 못한다.
+# 명령이 끊겨도 SQL은 서버에서 마저 돈다. 정한 시각이 지나면 시작하지 않고, 바꾸는 사이에
+# 지났으면 되돌려서, 배포가 다시 켠 DAG를 뒤늦게 멈추지 못하게 한다.
 PAUSE_FINISHED_SQL = """DO $$ BEGIN
 FOR i IN 1..50 LOOP
  EXIT WHEN clock_timestamp() >= to_timestamp({until});
@@ -59,14 +59,17 @@ FOR i IN 1..50 LOOP
   WHERE d.dag_id IN ({names}) AND d.is_paused = (d.dag_id IN (
    SELECT dag_id FROM public.dag_run WHERE state IS NULL OR state NOT IN ('success','failed')))
   FOR NO KEY UPDATE SKIP LOCKED);
- IF FOUND THEN RETURN; END IF;
+ IF FOUND THEN
+  IF clock_timestamp() >= to_timestamp({until}) THEN RAISE EXCEPTION 'pause expired'; END IF;
+  RETURN;
+ END IF;
  PERFORM pg_sleep(0.1);
 END LOOP;
 END $$;"""
 # 실행 기록 14일치로 계산하면 이 안에 97%가 모두 멈춘다. GitHub 배포 작업의 제한 시간은 75분이다.
 IDLE_SECONDS = 1200
 SQL_SECONDS = 15
-# 이 시각까지 시작한 변경은 잠금 대기 3초를 더해도 명령이 끊기기(SQL_SECONDS) 전에 끝난다.
+# 멈추는 SQL의 유효 시간. 명령이 끊기는 때(SQL_SECONDS)보다 5초 먼저 끝난다.
 PAUSE_SECONDS = 10
 RESUME_ATTEMPTS = 5
 IMAGE_INSPECT = """{"id":{{json .Id}},"os":{{json .Os}},"arch":{{json .Architecture}},

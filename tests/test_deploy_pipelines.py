@@ -1150,6 +1150,15 @@ def test_postgres_backend_deploy_pauses_only_finished_dags(metadata_pg):
     # 정한 시각이 지난 뒤에 도는 SQL은 아무것도 바꾸지 않는다.
     sql(pause(seconds=-1))
     assert paused().stdout.strip() == "operator,raced"
+    # 시각 전에 시작했어도 바꾸는 사이에 지나면 되돌린다.
+    blocker = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    blocker.stdin.write("BEGIN; LOCK TABLE dag; SELECT 'held'; SELECT pg_sleep(2.5); COMMIT;\n")
+    blocker.stdin.close()
+    assert blocker.stdout.readline().strip() == "held"
+    late = sql(pause(seconds=2), check=False)
+    blocker.wait(timeout=10)
+    assert late.returncode != 0 and "pause expired" in late.stderr
+    assert paused().stdout.strip() == "operator,raced"
     # scheduler가 행을 잡고 있어도 기다리거나 실패하지 않고 나머지를 처리한다.
     holder = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:

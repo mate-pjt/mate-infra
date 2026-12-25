@@ -952,8 +952,7 @@ def test_pause_statement_expires_before_its_command_can_be_cut_off(sql_gate, mon
     monkeypatch.setattr(m.time, "time", lambda: 1000.9)
     sql_gate.pause_finished(["a"])
     assert f"to_timestamp({1000 + m.PAUSE_SECONDS})" in sql_gate.sent[0]
-    lock_timeout = 3
-    assert m.PAUSE_SECONDS + lock_timeout < m.SQL_SECONDS
+    assert m.PAUSE_SECONDS < m.SQL_SECONDS
 
 
 def test_no_sql_is_sent_when_there_is_nothing_to_pause(sql_gate):
