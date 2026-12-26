@@ -1,9 +1,12 @@
 """VM 파일의 포트·인증·권한·이미지 고정 계약을 검사한다."""
 
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -194,4 +197,140 @@ def test_public_web_port_never_exposes_airflow():
         re.S,
     )[1]
     assert int(web_port) in {r[0] for r in ranges}
-    assert f"start mate-web {web_port} " in (ops / "web/deploy-web.sh").read_text()
+    assert f"name=mate-web port={web_port}\n" in (ops / "web/deploy-web.sh").read_text()
+
+
+def run_web_deploy(tmp_path, *args, broken=""):
+    """가짜 docker와 임시 저장소로 deploy-web.sh를 끝까지 돌리고, 종료 코드와 docker 호출을 돌려준다.
+
+    화면마다 `<이름>-old` 컨테이너가 `sha256:<이름>-old` 이미지로 이미 돌고 있다.
+    broken에 적은 컨테이너는 새 이미지로 띄우면 정상이 되지 않는다.
+    """
+    repo, bin_dir, log = tmp_path / "repo", tmp_path / "bin", tmp_path / "docker.log"
+
+    def git(*command):
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+        return subprocess.run(
+            ["git", "-C", str(repo), *identity, *command],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    repo.mkdir()
+    git("init", "-q", "-b", "main")
+    git("remote", "add", "origin", str(repo))
+    git("commit", "-q", "--allow-empty", "-m", "main")
+    git("checkout", "-q", "-b", "dev")
+    git("commit", "-q", "--allow-empty", "-m", "dev")
+    commits = {branch: git("rev-parse", branch) for branch in ("main", "dev")}
+
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text(
+        """#!/bin/bash
+echo "$*" >>"$DOCKER_LOG"
+case "$1 $2" in
+    "build "*) cat >/dev/null ;;
+    "image inspect") echo sha256:new ;;
+    "ps -aq") name=${4#name=^/}; echo "${name%?}-old" ;;
+    "inspect -f")
+        if [ "$3" = "{{.Image}}" ]; then echo "sha256:$4"
+        elif [ "$4" = "$BROKEN" ] && grep -- "--name $4 " "$DOCKER_LOG" | tail -1 | grep -q "sha256:new$"
+        then echo unhealthy
+        else echo healthy; fi ;;
+esac
+"""
+    )
+    docker.chmod(0o755)
+    script = (ROOT / "ops/web/deploy-web.sh").read_text()
+    # 이 컴퓨터에서 도는 실제 배포의 잠금과 부딪히지 않게 한다.
+    local_script = tmp_path / "deploy-web.sh"
+    local_script.write_text(script.replace("/tmp/mate-web-deploy", f"{tmp_path}/lock"))
+    result = subprocess.run(
+        ["bash", str(local_script), *(commits.get(arg, arg) for arg in args)],
+        env=os.environ
+        | {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "DOCKER_LOG": str(log),
+            "BROKEN": broken,
+            "MATE_WEB_REPO": str(repo),
+            "MATE_WEB_HOST": "local",
+            "MATE_WEB_DEPLOY_LOCKED": "1",
+        },
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode, log.read_text().splitlines() if log.exists() else []
+
+
+def started_web_containers(calls):
+    """띄운 컨테이너의 (이름, 주소, 이미지)를 순서대로 돌려준다."""
+    return [
+        re.search(r"--name (\S+) .* -p (\S+):3000 .* (\S+)$", call).groups()
+        for call in calls
+        if call.startswith("run ")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "name", "port", "api", "site"),
+    [
+        (["main"], "mate-web", 18090, "https://api.mate-bid.com", "https://mate-bid.com"),
+        (
+            ["test", "dev"],
+            "mate-web-test",
+            18092,
+            "https://api-test.mate-bid.com",
+            "https://dev.mate-bid.com",
+        ),
+    ],
+)
+def test_web_deploy_only_touches_its_own_screen(tmp_path, args, name, port, api, site):
+    code, calls = run_web_deploy(tmp_path, *args)
+    assert code == 0
+
+    build = next(call for call in calls if call.startswith("build "))
+    assert f"NEXT_PUBLIC_MATE_API_BASE_URL={api} " in build
+    assert f"NEXT_PUBLIC_SITE_URL={site} " in build
+    assert started_web_containers(calls) == [
+        ("mate-web-candidate", "127.0.0.1:18091", "sha256:new"),
+        (name, f"127.0.0.1:{port}", "sha256:new"),
+    ]
+    # 확인용과 자기 화면만 지운다. 확인용은 띄우기 전에 치워, 다른 화면의 끊긴 배포가 남긴 것도 없앤다.
+    removed = [call.removeprefix("rm -f ") for call in calls if call.startswith("rm ")]
+    assert removed == ["mate-web-candidate", "mate-web-candidate", name]
+    first_run = next(i for i, call in enumerate(calls) if call.startswith("run "))
+    assert calls.index("rm -f mate-web-candidate") < first_run
+
+
+@pytest.mark.parametrize(
+    ("args", "name", "port"),
+    [(["main"], "mate-web", 18090), (["test", "dev"], "mate-web-test", 18092)],
+)
+def test_web_deploy_restores_its_own_previous_image(tmp_path, args, name, port):
+    """바꾼 뒤 새 화면이 멈추면 같은 화면의 이전 이미지를 같은 이름과 포트로 다시 띄운다."""
+    code, calls = run_web_deploy(tmp_path, *args, broken=name)
+    assert code == 1
+    assert started_web_containers(calls)[1:] == [
+        (name, f"127.0.0.1:{port}", "sha256:new"),
+        (name, f"127.0.0.1:{port}", f"sha256:{name}-old"),
+    ]
+    assert {call for call in calls if call.startswith("rm ")} == {
+        "rm -f mate-web-candidate",
+        f"rm -f {name}",
+    }
+
+
+@pytest.mark.parametrize("args", [["main"], ["test", "dev"]])
+def test_web_deploy_keeps_current_screen_when_candidate_fails(tmp_path, args):
+    code, calls = run_web_deploy(tmp_path, *args, broken="mate-web-candidate")
+    assert code == 1
+    assert [name for name, *_ in started_web_containers(calls)] == ["mate-web-candidate"]
+    assert {call for call in calls if call.startswith("rm ")} == {"rm -f mate-web-candidate"}
+
+
+def test_web_production_deploy_rejects_commit_only_on_dev(tmp_path):
+    code, calls = run_web_deploy(tmp_path, "dev")
+    assert code != 0
+    assert calls == []

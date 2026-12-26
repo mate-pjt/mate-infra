@@ -13,7 +13,7 @@
 
 ## 운영 화면 (`mate-bid.com`)
 
-화면은 `mate-service`의 `mate-web` 컨테이너(127.0.0.1:18090)에서 돈다. API와 같은 길(Caddy → VPN EC2 → `mate-service`)을 쓰고 HAProxy는 거치지 않는다. 18082는 Airflow API가 쓰므로 화면에 쓰거나 전달 범위에 넣지 않는다.
+화면은 `mate-service`의 `mate-web` 컨테이너(127.0.0.1:18090)에서 돈다. API와 같은 길(Caddy → VPN EC2 → `mate-service`)을 쓰고 HAProxy는 거치지 않는다. 18082는 Airflow API가 쓰므로 화면에 쓰거나 전달 범위에 넣지 않는다. 테스트 화면은 `deploy-web.sh test <커밋>`으로 `mate-web-test` 컨테이너(127.0.0.1:18092)에 띄운다. 아직 밖에서 들어오는 길은 없다.
 
 처음 한 번, 이 순서로 연결한다. 앞 단계가 확인된 뒤에만 다음으로 간다.
 
