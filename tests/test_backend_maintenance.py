@@ -296,6 +296,32 @@ def test_writer_inventory_rejects_unknown_container_processes(inventory_fixture,
         f.production.writer_inventory({})
 
 
+@pytest.mark.parametrize("failures", [1, 2, 3])
+def test_writer_inventory_counts_again_when_a_temporary_container_vanishes(
+    inventory_fixture, monkeypatch, failures
+):
+    """`docker run --rm`으로 잠깐 뜬 컨테이너가 사라져도 배포를 멈추지 않는다. 계속 실패하면 멈춘다."""
+    f = inventory_fixture
+    f.containers.append(inventory_container())
+    command, sleeps = f.production.command, []
+    monkeypatch.setattr(m.time, "sleep", sleeps.append)
+
+    def vanishing(*args):
+        if len(f.top_calls) < failures:
+            f.top_calls.append("vanished")
+            raise m.CommandFailed("No such container")
+        return command(*args)
+
+    monkeypatch.setattr(f.production, "command", vanishing)
+    if failures == 3:
+        with pytest.raises(m.CommandFailed):
+            f.production.writer_inventory({})
+    else:
+        f.production.writer_inventory({})
+        assert f.top_calls[-1] == "other-id"
+    assert sleeps == [1] * min(failures, 2)
+
+
 def test_writer_inventory_checks_adopted_prod_slot(inventory_fixture):
     f = inventory_fixture
     f.containers.append(
@@ -707,8 +733,12 @@ def scenario(production, monkeypatch):
 
     def switch(slot, *, recover=True):
         assert recover is False
-        assert p.journal.read()["phase"] == "http-block-intent"
-        state["events"].append("http-block")
+        expected, event = {
+            "green": ("http-block-intent", "http-block"),
+            "blue": ("http-restore-intent", "http-restore"),
+        }[slot]
+        assert p.journal.read()["phase"] == expected
+        state["events"].append(event)
         state["routes"]["prod"] = "prod_" + slot
 
     monkeypatch.setattr(p.deployment, "switch", switch)
@@ -805,6 +835,82 @@ def test_deploy_waits_until_running_collection_finishes_and_is_paused(scenario):
     assert polls == [False, False]
     assert gate.events.index("pause") < gate.events.index("close")
     assert gate.dags == {"paused": True, "unpaused": False}
+
+
+def haproxy_session(identity, backend, status, state):
+    return (
+        f"{identity}: [26/Dec/2026:13:37:14.262751] id=1 proto=tcpv4 source=192.0.2.1:1\n"
+        f"  frontend=prod (id=2 mode=http), listener=? (id=1) addr=192.0.2.2:1\n"
+        f"  backend={backend} (id=5 mode=http) addr=192.0.2.3:1\n"
+        f"  txn=0x7c flags=0x8000 meth=1 status={status} req.st={state} rsp.st={state} req.f=0xcc\n"
+        f"      h1s=0x7c h1s.flg=0xc010 .req.state={state} .res.state={state}\n\n"
+    )
+
+
+def test_open_notification_connection_is_closed_and_the_deploy_continues(scenario, monkeypatch):
+    """2026-12-26 배포는 열려 있던 알림 WebSocket 하나를 300초 기다리다 실패했다."""
+    p, _, _, args = scenario
+    sessions = {
+        "0xa1": ("prod_blue", 101, "MSG_TUNNEL"),
+        "0xa2": ("prod_blue", -1, "MSG_DONE"),
+        "0xa3": ("test_green", 101, "MSG_TUNNEL"),
+        "0xa4": ("prod_green", 101, "MSG_TUNNEL"),
+    }
+    closed = []
+
+    def proxy(command, *_):
+        if command == "show sess all":
+            return "".join(haproxy_session(key, *value) for key, value in sessions.items())
+        if command.startswith("shutdown session "):
+            closed.append(command.split()[-1])
+            del sessions[closed[-1]]
+            return "\n"
+        assert command == "show stat"
+        count = sum(backend == "prod_blue" for backend, *_ in sessions.values())
+        sessions.pop("0xa2", None)  # 일반 요청은 다음 확인 전에 스스로 끝난다.
+        return f"# pxname,svname,scur\nprod_blue,BACKEND,{count}\n"
+
+    monkeypatch.setattr(deploy, "proxy_command", proxy)
+    assert p.maintenance(*args) == "DEPLOYED"
+    assert closed == ["0xa1"]
+    assert set(sessions) == {"0xa3", "0xa4"}
+
+
+@pytest.mark.parametrize("answer", ["busy", "no-answer"])
+@pytest.mark.parametrize("gate_closed", [False, True])
+def test_drain_timeout_returns_the_site_and_collection_to_the_old_state(
+    scenario, monkeypatch, answer, gate_closed
+):
+    p, gate, state, args = scenario
+    if gate_closed:
+        gate.current = closed_gate()
+        gate.original["admission_closed"] = True
+        gate.dags = {"paused": True}
+    before = gate.dags.copy()
+
+    def proxy(command, *_):
+        if answer == "no-answer":
+            raise TimeoutError("synthetic socket timeout")
+        return "# pxname,svname,scur\nprod_blue,BACKEND,1\n"
+
+    monkeypatch.setattr(deploy, "proxy_command", proxy)
+    assert p.maintenance(*args) == "DEFERRED_BUSY"
+    assert state["events"] == [
+        "probe-live",
+        "scheduler-stop",
+        "http-block",
+        "http-restore",
+        "scheduler-start",
+        "scheduler-policy-restored",
+    ]
+    assert state["running"] and not state["candidate"]
+    assert state["routes"] == args[-1]
+    assert bool(gate.current["triggers"]) is gate_closed and not gate.guard
+    assert gate.dags == before
+    assert state["scheduler"]["restart"]["Name"] == "unless-stopped"
+    journal = p.journal.read()
+    assert journal["phase"] == "deferred-busy" and journal["owned_pauses"] == []
+    p.journal.refuse_incomplete()
 
 
 def test_failure_after_closing_the_gate_keeps_the_list_of_paused_dags(scenario):

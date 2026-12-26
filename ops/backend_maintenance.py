@@ -72,6 +72,8 @@ SQL_SECONDS = 15
 # 멈추는 SQL의 유효 시간. 명령이 끊기는 때(SQL_SECONDS)보다 5초 먼저 끝난다.
 PAUSE_SECONDS = 10
 RESUME_ATTEMPTS = 5
+# 이 시간 동안 사이트는 503이다. 안에 끝나지 않으면 배포 전으로 되돌린다.
+HTTP_DRAIN_SECONDS = 60
 IMAGE_INSPECT = """{"id":{{json .Id}},"os":{{json .Os}},"arch":{{json .Architecture}},
 "digests":{{json .RepoDigests}},"labels":{{json .Config.Labels}}}"""
 CONTAINER_INSPECT = """{"id":{{json .Id}},"name":{{json .Name}},
@@ -230,6 +232,16 @@ def validate_gate(value):
     return value
 
 
+def websocket_sessions(text, backend):
+    """HAProxy `show sess all`에서 이 backend에 붙은 WebSocket 연결의 번호만 고른다."""
+    return [
+        session.split(":", 1)[0]
+        for session in re.split(r"(?m)^(?=0x[0-9a-f]+: )", text)
+        if re.search(rf"(?m)^  backend={backend} ", session)
+        and re.search(r"(?m)^  txn=.* status=101 ", session)
+    ]
+
+
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -245,6 +257,10 @@ def locked(path, helper):
 
 class StageExpired(RuntimeError):
     """단계 제한 시간이 끝나 명령을 시작하지 못했거나 실행 중에 끊었다."""
+
+
+class CommandFailed(RuntimeError):
+    """docker 명령이 끝났지만 실패로 답했다."""
 
 
 class Journal:
@@ -530,7 +546,7 @@ class Production:
                 raise StageExpired(message) from None
             raise RuntimeError(message) from None
         if result.returncode or (quiet_stderr and result.stderr):
-            raise RuntimeError("Prod command failed; sensitive output suppressed.")
+            raise CommandFailed("Prod command failed; sensitive output suppressed.")
         return result.stdout
 
     def inspect(self, identity):
@@ -626,6 +642,16 @@ class Production:
         return [self.inspect(i) for i in self.command("ps", "-aq", "--no-trunc").split()]
 
     def writer_inventory(self, expected):
+        # `docker run --rm` 같은 임시 컨테이너가 목록을 읽는 사이 사라지면 docker 명령이 실패한다.
+        # 건너뛰지 않고 처음부터 다시 세어, 한 번은 빠짐없이 확인해야 통과한다.
+        for _ in range(2):
+            try:
+                return self._writer_inventory(expected)
+            except CommandFailed:
+                time.sleep(self.timeout(1))
+        return self._writer_inventory(expected)
+
+    def _writer_inventory(self, expected):
         """Verify adopted topology, identity mounts, and uid/JVM process containment.
 
         Initial adoption must establish that no out-of-contract writer exists.
@@ -1098,6 +1124,24 @@ class Production:
         self.command("rm", identifier)
         return result["status"] == "safe"
 
+    def http_drained(self, slot):
+        """이전 서버로 가던 연결이 모두 끝났는지 본다.
+
+        알림 WebSocket은 화면을 닫기 전에는 끝나지 않으므로 끊는다. 화면이 스스로 다시 연결한다.
+        일반 요청은 끊지 않고 기다린다.
+        """
+
+        def ask(command):
+            return self.h.proxy_command(command, self.root, self.timeout(5))
+
+        backend = "prod_" + slot
+        try:
+            for session in websocket_sessions(ask("show sess all"), backend):
+                ask("shutdown session " + session)
+            return self.h.backend_sessions(ask("show stat"), backend) == 0
+        except (StageExpired, OSError):
+            return False  # 답을 받지 못하면 끝나지 않은 것으로 본다.
+
     def ready(self, slot, policy, identity=None):
         with self.stage(180):
             return self._ready(slot, policy, identity)
@@ -1326,19 +1370,17 @@ class Production:
         self.deployment.switch(new_slot, recover=False)
         expected_routes = routes | {"prod": "prod_" + new_slot}
         self.routes(expected_routes)
-        with self.stage(300):
-            drained = self.wait_until(
-                lambda: (
-                    self.h.backend_sessions(
-                        self.h.proxy_command("show stat", self.root, self.timeout(5)),
-                        "prod_" + old_slot,
-                    )
-                    == 0
-                ),
-                300,
-            )
+        with self.stage(HTTP_DRAIN_SECONDS):
+            drained = self.wait_until(lambda: self.http_drained(old_slot), HTTP_DRAIN_SECONDS)
         if not drained:
-            raise RuntimeError("HTTP drain timed out; old retained, no candidate start.")
+            # 이전 서버를 끄기 전이라 그대로 되돌릴 수 있다. 사이트부터 살리고 수집을 켠다.
+            self.journal.write("http-restore-intent")
+            self.deployment.switch(old_slot, recover=False)
+            self.routes(routes)
+            restored_gate = self.reopen_scheduler(gate, owned, installed, pipeline_ids, scheduler)
+            with self.stage(120):
+                self.restore_scheduler_policy(gate, pipeline_ids, scheduler)
+            return self.defer(gate, restored_gate, routes, old, pipeline_ids)
         self.journal.write("pending-drain")
         with self.stage(300):
             pending_safe = self.wait_until(
@@ -1374,17 +1416,7 @@ class Production:
         if gate.identity() != owned:
             raise RuntimeError("Admission ownership changed before restoration.")
         self.journal.write("backend-ready-admission-closed")
-        if installed:
-            self.journal.write("restoring-admission")
-            gate.open_owned(owned)
-        elif not all(gate.pauses().values()):
-            raise RuntimeError(
-                "Original closed gate requires all DAGs paused before scheduler start."
-            )
-        restored_gate = owned | {"triggers": []} if installed else owned
-        if gate.identity() != restored_gate:
-            raise RuntimeError("Admission restoration mismatch.")
-        self.restart_scheduler(gate, pipeline_ids, restored_gate, scheduler)
+        restored_gate = self.reopen_scheduler(gate, owned, installed, pipeline_ids, scheduler)
         gate.resume(collecting)
         self.journal.write("collection-resumed", owned_pauses=[])
         with self.stage(120):
@@ -1411,6 +1443,21 @@ class Production:
             gate.restore_record()
             self.journal.write("complete", result="DEPLOYED")
         return "DEPLOYED"
+
+    def reopen_scheduler(self, gate, owned, installed, pipeline_ids, scheduler):
+        """닫은 gate를 열고 scheduler를 다시 켠다. 돌려주는 값은 열린 뒤의 gate다."""
+        if installed:
+            self.journal.write("restoring-admission")
+            gate.open_owned(owned)
+        elif not all(gate.pauses().values()):
+            raise RuntimeError(
+                "Original closed gate requires all DAGs paused before scheduler start."
+            )
+        restored_gate = owned | {"triggers": []} if installed else owned
+        if gate.identity() != restored_gate:
+            raise RuntimeError("Admission restoration mismatch.")
+        self.restart_scheduler(gate, pipeline_ids, restored_gate, scheduler)
+        return restored_gate
 
     def resume_collection(self, gate, original_gate):
         """gate가 처음 그대로일 때만 켠다. 확인할 수 없으면 켤 목록을 기록에 남긴 채 멈춘다."""
