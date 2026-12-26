@@ -194,4 +194,4 @@ def test_public_web_port_never_exposes_airflow():
         re.S,
     )[1]
     assert int(web_port) in {r[0] for r in ranges}
-    assert f"start mate-web {web_port} " in (ops / "web/deploy-web.sh").read_text()
+    assert f"name=mate-web port={web_port}\n" in (ops / "web/deploy-web.sh").read_text()
