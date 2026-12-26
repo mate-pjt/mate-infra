@@ -232,15 +232,14 @@ def validate_gate(value):
     return value
 
 
-def only_websockets_left(text, backend):
-    """HAProxy `show sess all`에서 이 backend에 남은 연결이 WebSocket뿐인지 본다."""
-    sessions = [
-        session
+def websocket_count(text, backend):
+    """HAProxy `show sess all`에서 이 backend에 붙은 WebSocket 연결을 센다."""
+    return sum(
+        bool(
+            re.search(rf"(?m)^  backend={backend} ", session)
+            and re.search(r"(?m)^  txn=.* status=101 ", session)
+        )
         for session in re.split(r"(?m)^(?=0x[0-9a-f]+: )", text)
-        if re.search(rf"(?m)^  backend={backend} ", session)
-    ]
-    return bool(sessions) and all(
-        re.search(r"(?m)^  txn=.* status=101 ", session) for session in sessions
     )
 
 
@@ -1139,10 +1138,12 @@ class Production:
 
         backend = "prod_" + slot
         try:
-            if only_websockets_left(ask("show sess all"), backend):
+            remaining = self.h.backend_sessions(ask("show stat"), backend)
+            # 목록이 중간에 잘리면 수가 맞지 않으므로 끊지 않는다.
+            if remaining and websocket_count(ask("show sess all"), backend) == remaining:
                 ask(f"shutdown sessions server {backend}/app")
-            return self.h.backend_sessions(ask("show stat"), backend) == 0
-        except (RuntimeError, OSError, ValueError):
+            return remaining == 0
+        except (RuntimeError, OSError, TypeError, ValueError):
             return False  # 답이 없거나 읽을 수 없으면 끝나지 않은 것으로 본다.
 
     def ready(self, slot, policy, identity=None):
@@ -1167,7 +1168,7 @@ class Production:
             )
 
         if not self.wait_until(check, 180):
-            raise RuntimeError("Candidate readiness failed; no old rollback.")
+            raise RuntimeError(f"Backend {slot} readiness failed; no automatic rollback.")
 
     def stop_old(self, old):
         with self.stage(900):

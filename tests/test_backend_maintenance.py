@@ -847,7 +847,10 @@ def haproxy_session(identity, backend, status, state):
     )
 
 
-def test_open_notification_connection_is_closed_and_the_deploy_continues(scenario, monkeypatch):
+@pytest.mark.parametrize("cut", [False, True])
+def test_open_notification_connection_is_closed_and_the_deploy_continues(
+    scenario, monkeypatch, cut
+):
     """2026-12-26 배포는 열려 있던 알림 WebSocket 하나를 300초 기다리다 실패했다."""
     p, _, _, args = scenario
     sessions = {
@@ -856,20 +859,23 @@ def test_open_notification_connection_is_closed_and_the_deploy_continues(scenari
         "0xa3": ("test_green", 101, "MSG_TUNNEL"),
         "0xa4": ("prod_green", 101, "MSG_TUNNEL"),
     }
-    closed = []
+    closed, lists = [], []
 
     def proxy(command, *_):
         if command == "show sess all":
-            return "".join(haproxy_session(key, *value) for key, value in sessions.items())
+            lists.append("".join(haproxy_session(key, *value) for key, value in sessions.items()))
+            if cut and len(lists) == 1:  # 첫 답은 알림 연결까지만 오고 끊긴다.
+                return lists[0][: lists[0].index("0xa2")]
+            return lists[-1]
         if command != "show stat":
             assert command == "shutdown sessions server prod_blue/app"
             closed.extend(key for key, value in sessions.items() if value[0] == "prod_blue")
             for key in closed:
                 del sessions[key]
             return "\n"
+        if lists:  # 일반 요청은 두 번째 확인 전에 스스로 끝난다. 그 전에 끊으면 closed에 남는다.
+            sessions.pop("0xa2", None)
         count = sum(backend == "prod_blue" for backend, *_ in sessions.values())
-        # 일반 요청은 다음 확인 전에 스스로 끝난다. 그 전에 끊으면 closed에 남는다.
-        sessions.pop("0xa2", None)
         return f"# pxname,svname,scur\nprod_blue,BACKEND,{count}\n"
 
     monkeypatch.setattr(deploy, "proxy_command", proxy)
@@ -878,7 +884,7 @@ def test_open_notification_connection_is_closed_and_the_deploy_continues(scenari
     assert set(sessions) == {"0xa3", "0xa4"}
 
 
-@pytest.mark.parametrize("answer", ["busy", "no-answer", "empty", "not-a-number"])
+@pytest.mark.parametrize("answer", ["busy", "no-answer", "empty", "not-a-number", "cut"])
 @pytest.mark.parametrize("gate_closed", [False, True])
 def test_drain_timeout_returns_the_site_and_collection_to_the_old_state(
     scenario, monkeypatch, answer, gate_closed
@@ -893,8 +899,8 @@ def test_drain_timeout_returns_the_site_and_collection_to_the_old_state(
     def proxy(command, *_):
         if answer == "no-answer":
             raise TimeoutError("synthetic socket timeout")
-        count = {"busy": "1", "not-a-number": "?"}.get(answer)
-        return f"# pxname,svname,scur\nprod_blue,BACKEND,{count}\n" if count else ""
+        row = {"busy": ",1\n", "not-a-number": ",?\n", "cut": ""}.get(answer)
+        return "" if row is None else "# pxname,svname,scur\nprod_blue,BACKEND" + row
 
     checked = []
     ready = p.ready

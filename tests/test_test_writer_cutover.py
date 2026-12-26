@@ -793,7 +793,7 @@ PROD_METHOD_AST_SHA256 = {
     "rolling_deploy": "b2702dbe8dd1290c621ff145b8b5181037cbf248c7cce6f190de7f06c81360cc",
 }
 PROD_FILE_SHA256 = {
-    "backend_maintenance.py": "5d03bd74e9c004d0e27f8caa56413dba67da200076fcea771f1893e22618d979",
+    "backend_maintenance.py": "a7d4c3e95449100653a92015182c584cf7c9dc7ed559fb30619d18464cf237e0",
     "deploy_prod.py": "b4824ad615959506434e40b412c160e00e19769a66af787c30aa291be5375231",
     "deploy_pipelines.py": "8f94e2f2f155131b5d5c368c75ddfb970543f98e67bdbf4b9dffd6a4b73148db",
     "install.py": "b050f142e3fda17201558bc9fc42416fd209a85758155fac9db877f50acbb4a3",
