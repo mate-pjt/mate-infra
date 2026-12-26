@@ -1,9 +1,12 @@
 """VM 파일의 포트·인증·권한·이미지 고정 계약을 검사한다."""
 
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -195,3 +198,96 @@ def test_public_web_port_never_exposes_airflow():
     )[1]
     assert int(web_port) in {r[0] for r in ranges}
     assert f"name=mate-web port={web_port}\n" in (ops / "web/deploy-web.sh").read_text()
+
+
+def run_web_deploy(tmp_path, *args):
+    """가짜 docker와 임시 저장소로 deploy-web.sh를 끝까지 돌리고, 종료 코드와 docker 호출을 돌려준다."""
+    repo, bin_dir, log = tmp_path / "repo", tmp_path / "bin", tmp_path / "docker.log"
+
+    def git(*command):
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+        return subprocess.run(
+            ["git", "-C", str(repo), *identity, *command],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    repo.mkdir()
+    git("init", "-q", "-b", "main")
+    git("remote", "add", "origin", str(repo))
+    git("commit", "-q", "--allow-empty", "-m", "main")
+    git("checkout", "-q", "-b", "dev")
+    git("commit", "-q", "--allow-empty", "-m", "dev")
+    commits = {branch: git("rev-parse", branch) for branch in ("main", "dev")}
+
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text(
+        """#!/bin/bash
+echo "$*" >>"$DOCKER_LOG"
+case "$1 $2" in
+    "build "*) cat >/dev/null ;;
+    "image inspect") echo sha256:new ;;
+    "inspect -f") echo healthy ;;
+esac
+"""
+    )
+    docker.chmod(0o755)
+    script = (ROOT / "ops/web/deploy-web.sh").read_text()
+    # 이 컴퓨터에서 도는 실제 배포의 잠금과 부딪히지 않게 한다.
+    local_script = tmp_path / "deploy-web.sh"
+    local_script.write_text(script.replace("/tmp/mate-web-deploy", f"{tmp_path}/lock"))
+    result = subprocess.run(
+        ["bash", str(local_script), *(commits.get(arg, arg) for arg in args)],
+        env=os.environ
+        | {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "DOCKER_LOG": str(log),
+            "MATE_WEB_REPO": str(repo),
+            "MATE_WEB_HOST": "local",
+            "MATE_WEB_DEPLOY_LOCKED": "1",
+        },
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode, log.read_text().splitlines() if log.exists() else []
+
+
+@pytest.mark.parametrize(
+    ("args", "name", "port", "api", "site"),
+    [
+        (["main"], "mate-web", 18090, "https://api.mate-bid.com", "https://mate-bid.com"),
+        (
+            ["test", "dev"],
+            "mate-web-test",
+            18092,
+            "https://api-test.mate-bid.com",
+            "https://dev.mate-bid.com",
+        ),
+    ],
+)
+def test_web_deploy_only_touches_its_own_screen(tmp_path, args, name, port, api, site):
+    code, calls = run_web_deploy(tmp_path, *args)
+    assert code == 0
+
+    build = next(call for call in calls if call.startswith("build "))
+    assert f"NEXT_PUBLIC_MATE_API_BASE_URL={api} " in build
+    assert f"NEXT_PUBLIC_SITE_URL={site} " in build
+    started = [
+        re.search(r"--name (\S+) .* -p (\S+):3000", c).groups()
+        for c in calls
+        if c.startswith("run ")
+    ]
+    assert started == [("mate-web-candidate", "127.0.0.1:18091"), (name, f"127.0.0.1:{port}")]
+    # 확인용과 자기 화면만 지운다. 확인용은 띄우기 전에 치워, 다른 화면의 끊긴 배포가 남긴 것도 없앤다.
+    removed = [call.removeprefix("rm -f ") for call in calls if call.startswith("rm ")]
+    assert removed == ["mate-web-candidate", "mate-web-candidate", name]
+    first_run = next(i for i, call in enumerate(calls) if call.startswith("run "))
+    assert calls.index("rm -f mate-web-candidate") < first_run
+
+
+def test_web_production_deploy_rejects_commit_only_on_dev(tmp_path):
+    code, calls = run_web_deploy(tmp_path, "dev")
+    assert code != 0
+    assert calls == []

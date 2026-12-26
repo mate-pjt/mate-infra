@@ -75,15 +75,16 @@ if [ "$2" = load ]; then gunzip | docker load -q; fi
 # 이름은 다른 이미지로 바뀔 수 있으니, 확인·전환·되돌리기 모두 고유 ID로 띄운다.
 image_id=$(docker image inspect -f '{{.Id}}' "$image")
 
-docker rm -f "$name-candidate" >/dev/null 2>&1 || true
-start "$name-candidate" 18091 "$image_id" no
-if ! healthy "$name-candidate"; then
-    docker logs --tail 20 "$name-candidate" >&2 || true
-    docker rm -f "$name-candidate" >/dev/null
+# 운영과 테스트가 확인용 포트를 함께 써서 이름도 같게 둔다. 어느 쪽 배포가 끊겨 남았든 여기서 치운다.
+docker rm -f mate-web-candidate >/dev/null 2>&1 || true
+start mate-web-candidate 18091 "$image_id" no
+if ! healthy mate-web-candidate; then
+    docker logs --tail 20 mate-web-candidate >&2 || true
+    docker rm -f mate-web-candidate >/dev/null
     echo "새 화면이 뜨지 않아 바꾸지 않았습니다. 지금 화면은 그대로입니다." >&2
     exit 1
 fi
-docker rm -f "$name-candidate" >/dev/null
+docker rm -f mate-web-candidate >/dev/null
 
 # 처음 배포면 빈 값이다. 조회가 실패하면 여기서 멈춰, 되돌릴 이미지를 모른 채 지금 화면을 지우지 않는다.
 previous=
