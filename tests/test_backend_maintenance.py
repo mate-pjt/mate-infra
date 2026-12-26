@@ -847,7 +847,7 @@ def haproxy_session(identity, backend, status, state):
     )
 
 
-@pytest.mark.parametrize("cut", [False, True])
+@pytest.mark.parametrize("cut", [None, "list", "count"])
 def test_open_notification_connection_is_closed_and_the_deploy_continues(
     scenario, monkeypatch, cut
 ):
@@ -864,7 +864,7 @@ def test_open_notification_connection_is_closed_and_the_deploy_continues(
     def proxy(command, *_):
         if command == "show sess all":
             lists.append("".join(haproxy_session(key, *value) for key, value in sessions.items()))
-            if cut and len(lists) == 1:  # 첫 답은 알림 연결까지만 오고 끊긴다.
+            if cut == "list" and len(lists) == 1:  # 첫 답은 알림 연결까지만 오고 끊긴다.
                 return lists[0][: lists[0].index("0xa2")]
             return lists[-1]
         if command != "show stat":
@@ -876,6 +876,8 @@ def test_open_notification_connection_is_closed_and_the_deploy_continues(
         if lists:  # 일반 요청은 두 번째 확인 전에 스스로 끝난다. 그 전에 끊으면 closed에 남는다.
             sessions.pop("0xa2", None)
         count = sum(backend == "prod_blue" for backend, *_ in sessions.values())
+        if cut == "count" and not lists:  # 10 같은 두 자리 수가 첫 자리에서 끊긴 답이다.
+            count = 1
         return f"# pxname,svname,scur\nprod_blue,BACKEND,{count}\n"
 
     monkeypatch.setattr(deploy, "proxy_command", proxy)

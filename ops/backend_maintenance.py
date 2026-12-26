@@ -232,15 +232,13 @@ def validate_gate(value):
     return value
 
 
-def websocket_count(text, backend):
-    """HAProxy `show sess all`에서 이 backend에 붙은 WebSocket 연결을 센다."""
-    return sum(
-        bool(
-            re.search(rf"(?m)^  backend={backend} ", session)
-            and re.search(r"(?m)^  txn=.* status=101 ", session)
-        )
+def websockets(text, backend):
+    """HAProxy `show sess all`에서 이 backend에 붙은 연결마다 WebSocket인지 돌려준다."""
+    return [
+        re.search(r"(?m)^  txn=.* status=101 ", session) is not None
         for session in re.split(r"(?m)^(?=0x[0-9a-f]+: )", text)
-    )
+        if re.search(rf"(?m)^  backend={backend} ", session)
+    ]
 
 
 def fingerprint(value):
@@ -1139,8 +1137,8 @@ class Production:
         backend = "prod_" + slot
         try:
             remaining = self.h.backend_sessions(ask("show stat"), backend)
-            # 목록이 중간에 잘리면 수가 맞지 않으므로 끊지 않는다.
-            if remaining and websocket_count(ask("show sess all"), backend) == remaining:
+            # 답이 중간에 잘리면 통계와 목록의 수가 맞지 않으므로 끊지 않는다.
+            if remaining and websockets(ask("show sess all"), backend) == [True] * remaining:
                 ask(f"shutdown sessions server {backend}/app")
             return remaining == 0
         except (RuntimeError, OSError, TypeError, ValueError):
