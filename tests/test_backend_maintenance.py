@@ -847,7 +847,7 @@ def haproxy_session(identity, backend, status, state):
     )
 
 
-@pytest.mark.parametrize("cut", [None, "list", "count"])
+@pytest.mark.parametrize("cut", [None, "list", "count", "both"])
 def test_open_notification_connection_is_closed_and_the_deploy_continues(
     scenario, monkeypatch, cut
 ):
@@ -859,26 +859,30 @@ def test_open_notification_connection_is_closed_and_the_deploy_continues(
         "0xa3": ("test_green", 101, "MSG_TUNNEL"),
         "0xa4": ("prod_green", 101, "MSG_TUNNEL"),
     }
-    closed, lists = [], []
+    closed, stats = [], []
 
     def proxy(command, *_):
         if command == "show sess all":
-            lists.append("".join(haproxy_session(key, *value) for key, value in sessions.items()))
-            if cut == "list" and len(lists) == 1:  # 첫 답은 알림 연결까지만 오고 끊긴다.
-                return lists[0][: lists[0].index("0xa2")]
-            return lists[-1]
+            answer = "".join(haproxy_session(key, *value) for key, value in sessions.items())
+            if cut in {"list", "both"} and len(stats) == 1:  # 알림 연결까지만 오고 끊긴다.
+                return answer[: answer.index("0xa2")]
+            return answer
         if command != "show stat":
             assert command == "shutdown sessions server prod_blue/app"
             closed.extend(key for key, value in sessions.items() if value[0] == "prod_blue")
             for key in closed:
                 del sessions[key]
             return "\n"
-        if lists:  # 일반 요청은 두 번째 확인 전에 스스로 끝난다. 그 전에 끊으면 closed에 남는다.
+        stats.append(command)
+        # 일반 요청은 두 번째 확인 전에 스스로 끝난다. 그 전에 끊으면 closed에 남는다.
+        if len(stats) > 1:
             sessions.pop("0xa2", None)
         count = sum(backend == "prod_blue" for backend, *_ in sessions.values())
-        if cut == "count" and not lists:  # 10 같은 두 자리 수가 첫 자리에서 끊긴 답이다.
-            count = 1
-        return f"# pxname,svname,scur\nprod_blue,BACKEND,{count}\n"
+        end = "\n"
+        if len(stats) == 1:
+            # count는 목록과 어긋난 수, both는 10 같은 수가 첫 자리에서 끊긴 답이다.
+            count, end = {"count": (1, "\n"), "both": (1, "")}.get(cut, (count, end))
+        return f"# pxname,svname,scur\nprod_blue,BACKEND,{count}{end}"
 
     monkeypatch.setattr(deploy, "proxy_command", proxy)
     assert p.maintenance(*args) == "DEPLOYED"
@@ -901,7 +905,7 @@ def test_drain_timeout_returns_the_site_and_collection_to_the_old_state(
     def proxy(command, *_):
         if answer == "no-answer":
             raise TimeoutError("synthetic socket timeout")
-        row = {"busy": ",1\n", "not-a-number": ",?\n", "cut": ""}.get(answer)
+        row = {"busy": ",1\n", "not-a-number": ",?\n", "cut": "\n"}.get(answer)
         return "" if row is None else "# pxname,svname,scur\nprod_blue,BACKEND" + row
 
     checked = []

@@ -1132,7 +1132,10 @@ class Production:
         """
 
         def ask(command):
-            return self.h.proxy_command(command, self.root, self.timeout(5))
+            answer = self.h.proxy_command(command, self.root, self.timeout(5))
+            if not answer.endswith("\n"):
+                raise RuntimeError("HAProxy answer was cut off.")
+            return answer
 
         backend = "prod_" + slot
         try:
