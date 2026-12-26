@@ -385,16 +385,21 @@ maintenance는 이미지 pull/Compose 검증과 read-only probe를 먼저 완료
 `DEFERRED_BUSY`/exit 2로 보류한다. 기다리는 중 오류가 나도 gate가 처음 그대로면 DAG를 다시 켠다.
 기다리는 동안 운영자가 목록의 DAG를 손으로 pause해도 배포가 다시 켜므로, 배포가 끝난 뒤에 pause한다.
 배포에 성공하면 새 scheduler의 heartbeat를 확인한 뒤 그 DAG만 다시 켜고 `owned_pauses`를 비운다.
-원래 pause돼 있던 DAG는 건드리지 않는다. gate를 닫은 뒤 실패하면 DAG를 자동으로 켜지 않는다.
-gate가 열리고 scheduler가 정상인 것을 확인한 다음 `owned_pauses`의 DAG만 켠다.
+원래 pause돼 있던 DAG는 건드리지 않는다. gate를 닫은 뒤 실패하면 DAG를 자동으로 켜지 않는다
+(아래 HTTP drain 시간 초과만 예외). gate가 열리고 scheduler가 정상인 것을 확인한 다음
+`owned_pauses`의 DAG만 켠다.
 
 모두 멈추면 원자 full gate를 설치하고, 기존 scheduler의 정확한
 ID/image/StartedAt/PID/RestartCount를 재확인하고 restart를 끈 뒤 TERM한다. 90초 안에
 exit 0·OOM=false·PID 0을 확인하고 durable 정상 종료 receipt를 남겨야 HTTP를 바꿀 수 있다.
 먼저 crash/restart한 scheduler는 배포자가 정상 종료한 것으로 인정하지 않는다.
-그 다음 빈 후보 슬롯으로 HTTP를 전환해 새 요청은 503을 받으며 기존 연결은 완료하게 한다.
-HTTP drain과 pending drain은
-각 300초, old TERM 관찰은 900초다. old의 restart를 끄고 정확한 컨테이너/PID/exit 및
+그 다음 빈 후보 슬롯으로 HTTP를 전환해 새 요청은 503을 받으며 기존 일반 요청은 완료하게 한다.
+알림 WebSocket은 화면을 닫기 전에는 끝나지 않으므로(HAProxy `timeout tunnel 1h`), 이전 슬롯에
+그것만 남으면 끊는다. 화면은 스스로 다시 연결한다.
+HTTP drain은 60초다. 시간 안에 끝나지 않으면 이전 서버를 끄기 전이므로 HTTP route를 되돌리고,
+이전 서버의 readiness를 확인한 뒤 소유한 gate와 scheduler, 멈춘 DAG를 배포 전으로 돌리고
+`DEFERRED_BUSY`/exit 2로 보류한다. readiness를 확인하지 못하면 수집을 켜지 않고 멈춘다.
+pending drain은 300초, old TERM 관찰은 900초다. old의 restart를 끄고 정확한 컨테이너/PID/exit 및
 writer inventory를 확인한 뒤 마지막 probe가 safe여야 후보를 `--pull never`로 시작한다.
 maintenance는 rolling의 old route rollback 경로를 호출하지 않는다. 후보가 정상화되면
 소유한 gate만 열고 동일 scheduler ID를 restart=no 상태로 기동한다. 명시적 start로 초기화된
@@ -419,8 +424,9 @@ OID·xmin·정의로 식별한다. 닫을 때는 같은 table lock 안에서 최
 처음 closed였던 gate와 모든 DAG pause는 보존한다. 원래 closed인 경우 모든 DAG가 paused여야
 시작·복원이 가능하다. scheduler 정지 중에는 소유한 정상 종료 receipt, 같은 API/processor/metadata의
 정상 상태, closed+idle gate를 함께 검사한다. 기존 readiness 검사에 scheduler 생략 옵션을 넣지 않는다.
-timeout·취소·기록 실패에서 자동 복구·재시도·강제 종료는 하지 않는다. 이미 open이 가능해진 `restoring-admission`
-이후에는 새 작업을 다시 중단하지 않는다.
+그 밖의 timeout·취소·기록 실패에서 자동 복구·재시도·강제 종료는 하지 않는다.
+writer inventory만 예외로, 임시 컨테이너가 사라져 docker 명령이 실패하면 처음부터 최대 두 번 다시 센다.
+이미 open이 가능해진 `restoring-admission` 이후에는 새 작업을 다시 중단하지 않는다.
 
 최초 설치는 별도 관리자 승인 대상이다. 도구 설치는 두 lock 아래 파일별 fsync 게시와
 `ops-installation.json`을 사용하며 중간 실패는 배포를 차단한다. 원래 route와 lock inode는

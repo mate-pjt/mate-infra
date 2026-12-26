@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from ops.deploy import backend_sessions, parse_routes
+from ops.backend_maintenance import Production
+from ops.deploy import Deployment, backend_sessions, parse_routes
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "/internal/v1/nara"
@@ -92,6 +93,8 @@ pytestmark = pytest.mark.skipif(
 # 실제 secret·DB·외부 API 없이 header 전달과 proxy 차단을 구별하는 테스트 double.
 # 내부 경로 이외에는 전부 200으로 응답하여 잘못 통과한 요청이 404처럼 보이지 않게 한다.
 SYNTHETIC_BACKEND = r"""
+import base64
+import hashlib
 import json
 import threading
 import time
@@ -103,6 +106,17 @@ def handler(slot):
         protocol_version = "HTTP/1.1"
 
         def handle_request(self):
+            if self.headers.get("Upgrade") == "websocket":
+                key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                accept = base64.b64encode(hashlib.sha1(key.encode()).digest()).decode()
+                self.send_response(101)
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept)
+                self.end_headers()
+                self.rfile.read(1)
+                self.close_connection = True
+                return
             body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
             valid = self.headers.get("Authorization") == "Bearer synthetic-ingestion-test-only"
             status = 401 if self.path.startswith("/internal/") and not valid else 200
@@ -156,6 +170,22 @@ for request in json.load(sys.stdin):
                       "body": json.loads(body) if body.startswith("{") else None})
     connection.close()
 print(json.dumps(responses))
+"""
+
+
+# 화면의 알림 연결처럼, 연결한 뒤 서버나 proxy가 끊을 때까지 그대로 둔다.
+WEBSOCKET_SCRIPT = r"""
+import socket
+import sys
+
+connection = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=60)
+connection.sendall(b"GET /ws HTTP/1.1\r\nHost: synthetic\r\nUpgrade: websocket\r\n"
+                   b"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                   b"Sec-WebSocket-Key: c3ludGhldGljLXdlYi1rZXk=\r\n\r\n")
+print(connection.recv(4096).split(b"\r\n")[0].decode(), flush=True)
+while connection.recv(4096):
+    pass
+print("closed", flush=True)
 """
 
 
@@ -480,3 +510,53 @@ def test_collection_follows_active_map_without_cutting_inflight_request(haproxy)
         assert not haproxy.control(
             "set map /usr/local/etc/haproxy/maps/routes.map prod prod_blue"
         ).strip()
+
+
+def test_prod_drain_closes_websockets_after_requests_finish(haproxy, tmp_path):
+    """처리 중인 일반 요청이 끝난 뒤 이전 슬롯의 알림 연결만 끊고, test의 연결은 그대로 둔다."""
+    helper = SimpleNamespace(
+        proxy_command=lambda command, root, timeout: haproxy.control(command),
+        backend_sessions=backend_sessions,
+    )
+    production = Production(Deployment("prod", tmp_path), helper)
+
+    def run(script, *args):
+        return subprocess.Popen(
+            ["docker", "exec", "-i", haproxy.app, "python", "-c", script, *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+
+    def flag(action):
+        docker("exec", haproxy.app, "sh", "-c", action)
+
+    flag("rm -f /tmp/inflight-started /tmp/release-inflight")
+    prod, test = run(WEBSOCKET_SCRIPT, "18080"), run(WEBSOCKET_SCRIPT, "18081")
+    slow = run(REQUESTS_SCRIPT)
+    try:
+        assert prod.stdout.readline().startswith("HTTP/1.1 101")
+        assert test.stdout.readline().startswith("HTTP/1.1 101")
+        slow.stdin.write(json.dumps([request("POST", f"{PREFIX}/source-payloads?hold=1")]))
+        slow.stdin.close()
+        slow.stdin = None
+        wait_for(lambda: backend_sessions(haproxy.control("show stat"), "prod_blue") == 2)
+
+        assert production.http_drained("blue") is False
+        assert backend_sessions(haproxy.control("show stat"), "prod_blue") == 2
+        assert slow.poll() is None and prod.poll() is None
+
+        flag("touch /tmp/release-inflight")
+        output, _ = slow.communicate(timeout=15)
+        assert json.loads(output)[0]["status"] == 200
+        wait_for(lambda: production.http_drained("blue"))
+        prod.wait(timeout=15)
+        assert prod.stdout.read() == "closed\n"
+        assert test.poll() is None
+        assert backend_sessions(haproxy.control("show stat"), "test_blue") == 1
+    finally:
+        flag("touch /tmp/release-inflight")
+        for process in (prod, test, slow):
+            process.kill()
+            process.wait(timeout=15)
+        haproxy.control("shutdown sessions server test_blue/app")
