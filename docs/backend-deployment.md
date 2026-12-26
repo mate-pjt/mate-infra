@@ -394,10 +394,11 @@ ID/image/StartedAt/PID/RestartCount를 재확인하고 restart를 끈 뒤 TERM�
 exit 0·OOM=false·PID 0을 확인하고 durable 정상 종료 receipt를 남겨야 HTTP를 바꿀 수 있다.
 먼저 crash/restart한 scheduler는 배포자가 정상 종료한 것으로 인정하지 않는다.
 그 다음 빈 후보 슬롯으로 HTTP를 전환해 새 요청은 503을 받으며 기존 일반 요청은 완료하게 한다.
-알림 WebSocket은 화면을 닫기 전에는 끝나지 않으므로(HAProxy `timeout tunnel 1h`) 이전 슬롯에
-붙은 것만 골라 끊는다. 화면은 스스로 다시 연결한다.
+알림 WebSocket은 화면을 닫기 전에는 끝나지 않으므로(HAProxy `timeout tunnel 1h`), 이전 슬롯에
+그것만 남으면 끊는다. 화면은 스스로 다시 연결한다.
 HTTP drain은 60초다. 시간 안에 끝나지 않으면 이전 서버를 끄기 전이므로 HTTP route를 되돌리고,
-소유한 gate와 scheduler, 멈춘 DAG를 배포 전으로 돌린 뒤 `DEFERRED_BUSY`/exit 2로 보류한다.
+이전 서버의 readiness를 확인한 뒤 소유한 gate와 scheduler, 멈춘 DAG를 배포 전으로 돌리고
+`DEFERRED_BUSY`/exit 2로 보류한다. readiness를 확인하지 못하면 수집을 켜지 않고 멈춘다.
 pending drain은 300초, old TERM 관찰은 900초다. old의 restart를 끄고 정확한 컨테이너/PID/exit 및
 writer inventory를 확인한 뒤 마지막 probe가 safe여야 후보를 `--pull never`로 시작한다.
 maintenance는 rolling의 old route rollback 경로를 호출하지 않는다. 후보가 정상화되면

@@ -178,7 +178,7 @@ WEBSOCKET_SCRIPT = r"""
 import socket
 import sys
 
-connection = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+connection = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=60)
 connection.sendall(b"GET /ws HTTP/1.1\r\nHost: synthetic\r\nUpgrade: websocket\r\n"
                    b"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
                    b"Sec-WebSocket-Key: c3ludGhldGljLXdlYi1rZXk=\r\n\r\n")
@@ -512,8 +512,8 @@ def test_collection_follows_active_map_without_cutting_inflight_request(haproxy)
         ).strip()
 
 
-def test_prod_drain_closes_only_the_websocket_of_the_old_slot(haproxy, tmp_path):
-    """알림 연결은 끊고, 처리 중인 일반 요청과 test의 연결은 그대로 둔다."""
+def test_prod_drain_closes_websockets_after_requests_finish(haproxy, tmp_path):
+    """처리 중인 일반 요청이 끝난 뒤 이전 슬롯의 알림 연결만 끊고, test의 연결은 그대로 둔다."""
     helper = SimpleNamespace(
         proxy_command=lambda command, root, timeout: haproxy.control(command),
         backend_sessions=backend_sessions,
@@ -543,16 +543,17 @@ def test_prod_drain_closes_only_the_websocket_of_the_old_slot(haproxy, tmp_path)
         wait_for(lambda: backend_sessions(haproxy.control("show stat"), "prod_blue") == 2)
 
         assert production.http_drained("blue") is False
-        assert prod.stdout.readline() == "closed\n"
-        wait_for(lambda: backend_sessions(haproxy.control("show stat"), "prod_blue") == 1)
-        assert production.http_drained("blue") is False
-        assert slow.poll() is None and test.poll() is None
-        assert backend_sessions(haproxy.control("show stat"), "test_blue") == 1
+        assert backend_sessions(haproxy.control("show stat"), "prod_blue") == 2
+        assert slow.poll() is None and prod.poll() is None
 
         flag("touch /tmp/release-inflight")
         output, _ = slow.communicate(timeout=15)
         assert json.loads(output)[0]["status"] == 200
         wait_for(lambda: production.http_drained("blue"))
+        prod.wait(timeout=15)
+        assert prod.stdout.read() == "closed\n"
+        assert test.poll() is None
+        assert backend_sessions(haproxy.control("show stat"), "test_blue") == 1
     finally:
         flag("touch /tmp/release-inflight")
         for process in (prod, test, slow):

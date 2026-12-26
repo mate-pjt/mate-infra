@@ -232,14 +232,16 @@ def validate_gate(value):
     return value
 
 
-def websocket_sessions(text, backend):
-    """HAProxy `show sess all`에서 이 backend에 붙은 WebSocket 연결의 번호만 고른다."""
-    return [
-        session.split(":", 1)[0]
+def only_websockets_left(text, backend):
+    """HAProxy `show sess all`에서 이 backend에 남은 연결이 WebSocket뿐인지 본다."""
+    sessions = [
+        session
         for session in re.split(r"(?m)^(?=0x[0-9a-f]+: )", text)
         if re.search(rf"(?m)^  backend={backend} ", session)
-        and re.search(r"(?m)^  txn=.* status=101 ", session)
     ]
+    return bool(sessions) and all(
+        re.search(r"(?m)^  txn=.* status=101 ", session) for session in sessions
+    )
 
 
 def fingerprint(value):
@@ -1127,8 +1129,9 @@ class Production:
     def http_drained(self, slot):
         """이전 서버로 가던 연결이 모두 끝났는지 본다.
 
-        알림 WebSocket은 화면을 닫기 전에는 끝나지 않으므로 끊는다. 화면이 스스로 다시 연결한다.
-        일반 요청은 끊지 않고 기다린다.
+        일반 요청은 끊지 않고 기다린다. 알림 WebSocket은 화면을 닫기 전에는 끝나지 않으므로,
+        그것만 남으면 끊는다. 화면이 스스로 다시 연결한다. 연결 번호는 다른 연결이 다시 쓸 수 있어
+        번호로 끊지 않고, 새 요청이 더 오지 않는 이전 서버의 연결을 통째로 끊는다.
         """
 
         def ask(command):
@@ -1136,11 +1139,11 @@ class Production:
 
         backend = "prod_" + slot
         try:
-            for session in websocket_sessions(ask("show sess all"), backend):
-                ask("shutdown session " + session)
+            if only_websockets_left(ask("show sess all"), backend):
+                ask(f"shutdown sessions server {backend}/app")
             return self.h.backend_sessions(ask("show stat"), backend) == 0
-        except (StageExpired, OSError):
-            return False  # 답을 받지 못하면 끝나지 않은 것으로 본다.
+        except (RuntimeError, OSError, ValueError):
+            return False  # 답이 없거나 읽을 수 없으면 끝나지 않은 것으로 본다.
 
     def ready(self, slot, policy, identity=None):
         with self.stage(180):
@@ -1373,10 +1376,13 @@ class Production:
         with self.stage(HTTP_DRAIN_SECONDS):
             drained = self.wait_until(lambda: self.http_drained(old_slot), HTTP_DRAIN_SECONDS)
         if not drained:
-            # 이전 서버를 끄기 전이라 그대로 되돌릴 수 있다. 사이트부터 살리고 수집을 켠다.
+            # 이전 서버를 끄기 전이라 그대로 되돌릴 수 있다. 사이트부터 살린다.
             self.journal.write("http-restore-intent")
             self.deployment.switch(old_slot, recover=False)
             self.routes(routes)
+            # 수집은 이전 서버가 요청을 받을 수 있을 때만 다시 켠다.
+            self.ready(old_slot, ledger, old["id"])
+            self.pipeline_quiescent(gate, pipeline_ids, owned)
             restored_gate = self.reopen_scheduler(gate, owned, installed, pipeline_ids, scheduler)
             with self.stage(120):
                 self.restore_scheduler_policy(gate, pipeline_ids, scheduler)

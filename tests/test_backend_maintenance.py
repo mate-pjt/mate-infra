@@ -861,13 +861,15 @@ def test_open_notification_connection_is_closed_and_the_deploy_continues(scenari
     def proxy(command, *_):
         if command == "show sess all":
             return "".join(haproxy_session(key, *value) for key, value in sessions.items())
-        if command.startswith("shutdown session "):
-            closed.append(command.split()[-1])
-            del sessions[closed[-1]]
+        if command != "show stat":
+            assert command == "shutdown sessions server prod_blue/app"
+            closed.extend(key for key, value in sessions.items() if value[0] == "prod_blue")
+            for key in closed:
+                del sessions[key]
             return "\n"
-        assert command == "show stat"
         count = sum(backend == "prod_blue" for backend, *_ in sessions.values())
-        sessions.pop("0xa2", None)  # 일반 요청은 다음 확인 전에 스스로 끝난다.
+        # 일반 요청은 다음 확인 전에 스스로 끝난다. 그 전에 끊으면 closed에 남는다.
+        sessions.pop("0xa2", None)
         return f"# pxname,svname,scur\nprod_blue,BACKEND,{count}\n"
 
     monkeypatch.setattr(deploy, "proxy_command", proxy)
@@ -876,7 +878,7 @@ def test_open_notification_connection_is_closed_and_the_deploy_continues(scenari
     assert set(sessions) == {"0xa3", "0xa4"}
 
 
-@pytest.mark.parametrize("answer", ["busy", "no-answer"])
+@pytest.mark.parametrize("answer", ["busy", "no-answer", "empty", "not-a-number"])
 @pytest.mark.parametrize("gate_closed", [False, True])
 def test_drain_timeout_returns_the_site_and_collection_to_the_old_state(
     scenario, monkeypatch, answer, gate_closed
@@ -891,15 +893,28 @@ def test_drain_timeout_returns_the_site_and_collection_to_the_old_state(
     def proxy(command, *_):
         if answer == "no-answer":
             raise TimeoutError("synthetic socket timeout")
-        return "# pxname,svname,scur\nprod_blue,BACKEND,1\n"
+        count = {"busy": "1", "not-a-number": "?"}.get(answer)
+        return f"# pxname,svname,scur\nprod_blue,BACKEND,{count}\n" if count else ""
 
+    checked = []
+    ready = p.ready
+
+    def old_ready(slot, release, identity):
+        assert (slot, release, identity) == ("blue", args[1], "old-id")
+        assert state["routes"] == args[-1] and gate.current["triggers"]
+        checked.append(slot)
+        ready()
+
+    monkeypatch.setattr(p, "ready", old_ready)
     monkeypatch.setattr(deploy, "proxy_command", proxy)
     assert p.maintenance(*args) == "DEFERRED_BUSY"
+    assert checked == ["blue"]
     assert state["events"] == [
         "probe-live",
         "scheduler-stop",
         "http-block",
         "http-restore",
+        "ready",
         "scheduler-start",
         "scheduler-policy-restored",
     ]
@@ -911,6 +926,35 @@ def test_drain_timeout_returns_the_site_and_collection_to_the_old_state(
     journal = p.journal.read()
     assert journal["phase"] == "deferred-busy" and journal["owned_pauses"] == []
     p.journal.refuse_incomplete()
+
+
+@pytest.mark.parametrize("failure", ["old-server", "pipelines"])
+def test_drain_timeout_keeps_collection_off_when_the_old_state_is_not_proven(
+    scenario, monkeypatch, failure
+):
+    """되돌린 이전 서버나 멈춰 둔 수집 상태가 이상하면 사이트 경로만 되돌리고 수집은 켜지 않는다."""
+    p, gate, state, args = scenario
+    monkeypatch.setattr(
+        deploy, "proxy_command", lambda *_: "# pxname,svname,scur\nprod_blue,BACKEND,1\n"
+    )
+    if failure == "old-server":
+        state["fail_ready"] = True
+    else:
+        quiescent = p.pipeline_quiescent
+
+        def broken(*arguments):
+            if p.journal.read()["phase"] == "http-restore-intent":
+                raise RuntimeError("synthetic pipelines drift")
+            quiescent(*arguments)
+
+        monkeypatch.setattr(p, "pipeline_quiescent", broken)
+    with pytest.raises(RuntimeError):
+        p.maintenance(*args)
+    assert state["routes"] == args[-1] and state["running"]
+    assert "scheduler-start" not in state["events"]
+    assert not {"open", "resume"} & set(gate.events)
+    assert p.journal.read()["phase"] == "http-restore-intent"
+    assert p.journal.read()["owned_pauses"] == ["unpaused"]
 
 
 def test_failure_after_closing_the_gate_keeps_the_list_of_paused_dags(scenario):
