@@ -214,7 +214,7 @@ def hold_single_run_lock():
     except BlockingIOError:
         os.close(lock)
         raise RuntimeError(
-            "다른 readonly-prod.py 실행이 진행 중입니다. 끝난 뒤 다시 실행하세요."
+            "다른 운영 DB 스크립트 실행이 진행 중입니다. 끝난 뒤 다시 실행하세요."
         ) from None
     return lock
 

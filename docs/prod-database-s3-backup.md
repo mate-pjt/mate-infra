@@ -13,3 +13,4 @@ AWS_PROFILE=mate-admin MATE_INFRA_APPROVED_APPLY=prod pulumi up --stack prod
 
 - 백업 암호는 서버의 `/etc/mate/prod/postgres/pgbackrest.conf`와 SSM `/mate/prod/database-backup/cipher`에 있다. 둘 다 잃으면 백업을 풀 수 없다.
 - 백업 계정은 지운 파일의 이전 버전을 없앨 수 없다. 잘못 지워도 14일 안에는 되살린다.
+- 서버를 새로 만들어 백업 암호가 바뀌었으면 예전 S3 백업과 연결되지 않고 멈춘다. SSM의 예전 암호는 그대로 남으므로, 그 암호를 서버 설정에 넣고 복구한다.

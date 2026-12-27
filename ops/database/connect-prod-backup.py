@@ -2,12 +2,12 @@
 
 사용자 Mac에서 mate-admin AWS 프로필로 한 번 실행한다. 버킷과 계정은 Pulumi(prod)가 먼저 만들어야 한다.
 
-1. 백업 암호를 SSM(BACKUP_PARAMETER)에 보관한다. 서버가 고장 나도 이 암호로 백업을 풀 수 있다.
-2. 백업 계정의 접근 키를 만들어 서버의 pgbackrest.conf에만 넣는다. 화면에는 출력하지 않는다.
-3. 서버에서 S3에 변경 기록이 실제로 저장되는지 확인한다. 실패하면 설정과 키를 원래대로 되돌린다.
+1. 백업 계정의 접근 키를 만들어 서버의 pgbackrest.conf에만 넣는다. 화면에는 출력하지 않는다.
+2. 서버에서 S3에 변경 기록이 실제로 저장되는지 확인한다. 실패하면 설정과 키를 원래대로 되돌린다.
+3. 백업 암호를 SSM(BACKUP_PARAMETER)에 보관한다. 서버가 고장 나도 이 암호로 백업을 풀 수 있다.
 4. S3에 첫 전체 백업을 만든다. 이것이 있어야 S3만으로 복구할 수 있다. 회선에 따라 몇 시간 걸릴 수 있다.
 
-중간에 끊겼으면 같은 명령을 다시 실행한다. 서버에 S3 설정이 이미 있으면 키를 새로 만들지 않고 3의 확인부터 다시 한다.
+중간에 끊겼으면 같은 명령을 다시 실행한다. 서버에 S3 설정이 이미 있으면 키를 새로 만들지 않고 2의 확인부터 다시 한다.
 """
 
 import argparse
@@ -21,6 +21,7 @@ from pathlib import Path
 
 HOST = "mate-service"
 CONF = "/etc/mate/prod/postgres/pgbackrest.conf"
+PREVIOUS = f"{CONF}.previous"
 BACKUP_PARAMETER = "/mate/prod/database-backup/cipher"
 PREFIX = "mate-prod-database-backup"
 PGBACKREST = "docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate"
@@ -75,13 +76,24 @@ def only(names, what):
 def write_conf(text):
     """백업 설정을 바꾼다. 전송이 끊겨도 원래 설정이 남도록, 다 받은 것을 확인한 뒤에만 옮겨 쓴다.
 
-    컨테이너가 같은 파일을 보고 있으므로 파일을 바꿔 끼우지 않고 내용만 다시 쓴다.
+    컨테이너가 같은 파일을 보고 있으므로 파일을 바꿔 끼우지 않고 내용만 다시 쓴다. 쓰는 도중 서버가 꺼져도
+    되살릴 수 있게 원본 사본(PREVIOUS)을 먼저 두고, 다 쓴 뒤 지운다.
     """
     digest = hashlib.sha256(text.encode()).hexdigest()
     remote(
         "umask 077; new=$(mktemp /etc/mate/prod/postgres/.pgbackrest.XXXXXX); trap 'rm -f \"$new\"' EXIT;"
-        f' cat > "$new"; echo "{digest}  $new" | sha256sum -c --status; cat "$new" > {CONF}',
+        f' cat > "$new"; echo "{digest}  $new" | sha256sum -c --status;'
+        f' old=$(mktemp /etc/mate/prod/postgres/.pgbackrest.XXXXXX); trap \'rm -f "$new" "$old"\' EXIT;'
+        f' cat {CONF} > "$old"; sync "$old"; mv "$old" {PREVIOUS};'
+        f' cat "$new" > {CONF}; sync {CONF}; rm {PREVIOUS}',
         text,
+    )
+
+
+def read_conf():
+    """백업 설정을 읽는다. 앞선 실행이 쓰는 도중 끊겨 원본 사본이 남아 있으면 먼저 되살린다."""
+    return remote(
+        f"if [ -f {PREVIOUS} ]; then cat {PREVIOUS} > {CONF}; sync {CONF}; rm {PREVIOUS}; fi; cat {CONF}"
     )
 
 
@@ -91,10 +103,9 @@ def backup_running():
     return bool(info) and info[0]["status"]["lock"]["backup"]["held"]
 
 
-def check_repository():
+def check_repository(attempts=1):
     """저장소를 준비하고 변경 기록이 실제로 저장되는지 확인한다. 여러 번 해도 된다."""
-    # 새 접근 키가 AWS 전체에 퍼지는 데 시간이 걸려, 정상이어도 처음 몇 번은 거절될 수 있다.
-    for remaining in range(11, -1, -1):
+    for remaining in range(attempts - 1, -1, -1):
         try:
             remote(f"{PGBACKREST} stanza-create >/dev/null; {PGBACKREST} check >/dev/null")
             return
@@ -128,14 +139,23 @@ def connect(profile, conf, cipher):
 
     bucket = only([b["Name"] for b in aws("s3api", "list-buckets")["Buckets"]], "버킷")
     user = only([u["UserName"] for u in aws("iam", "list-users")["Users"]], "계정")
-    # 서버에 S3 설정이 없으므로 남아 있는 키는 앞서 중단된 실행이 만든 것이다. 쓰는 곳이 없어 지운다.
-    for old in aws("iam", "list-access-keys", "--user-name", user)["AccessKeyMetadata"]:
-        delete_key(profile, user, old["AccessKeyId"])
+    # 한 번도 쓰이지 않은 키는 앞서 중단된 실행이 남긴 것이라 지운다. 쓰인 적이 있으면 사람이 확인하게 멈춘다.
+    keys = aws("iam", "list-access-keys", "--user-name", user)["AccessKeyMetadata"]
+    ids = [key["AccessKeyId"] for key in keys]
+    for key_id in ids:
+        used = aws("iam", "get-access-key-last-used", "--access-key-id", key_id)
+        if "LastUsedDate" in used["AccessKeyLastUsed"]:
+            raise RuntimeError(
+                f"계정 {user}에 이미 쓰인 접근 키가 있습니다. 다른 곳에서 쓰는지 확인하고, 안 쓰면 지운 뒤 다시 실행하세요."
+            )
+    for key_id in ids:
+        delete_key(profile, user, key_id)
     key = aws("iam", "create-access-key", "--user-name", user)["AccessKey"]
     added = repo_settings(bucket, key["AccessKeyId"], key["SecretAccessKey"], cipher)
     try:
         write_conf(conf.replace("\n[mate]\n", f"\n{added}[mate]\n"))
-        check_repository()
+        # 새 접근 키가 AWS 전체에 퍼지는 데 시간이 걸려, 정상이어도 처음 몇 번은 거절될 수 있다.
+        check_repository(attempts=12)
     except Exception:
         deleted = attempt(lambda: delete_key(profile, user, key["AccessKeyId"]))
         restored = attempt(lambda: write_conf(conf))
@@ -171,7 +191,7 @@ def main():
         raise RuntimeError("Mate AWS 계정이 아닙니다.")
     lock = readonly.hold_single_run_lock()  # noqa: F841 - 프로세스가 끝날 때까지 잠금을 쥔다.
     readonly.remove_leftover_requests()
-    conf = remote(f"cat {CONF}")
+    conf = read_conf()
     if conf.count("\n[mate]\n") != 1:
         raise RuntimeError("백업 설정 파일이 예상한 모양이 아닙니다.")
     if backup_running():
@@ -181,19 +201,19 @@ def main():
     ciphers = [line.partition("=")[2] for line in conf.splitlines() if "-cipher-pass=" in line]
     if len(set(ciphers)) != 1:
         raise RuntimeError("백업 설정 파일의 암호가 예상과 다릅니다.")
-    # 다시 실행할 때도 저장해, 아래 PASS가 나오면 SSM의 암호가 지금 쓰는 암호와 같게 한다.
-    readonly.put_parameter(
-        args.profile,
-        ciphers[0],
-        BACKUP_PARAMETER,
-        "서버 운영 DB 백업 암호 (ops/database/connect-prod-backup.py)",
-    )
     if "\nrepo2-" not in conf:
         connect(args.profile, conf, ciphers[0])
     elif not attempt(check_repository):
         raise RuntimeError(
             f"서버에 S3 설정이 있지만 연결되지 않습니다. {CONF}의 repo2 줄과 백업 계정의 접근 키를 확인하세요."
         )
+    # 이 암호로 S3 백업이 열리는 것을 확인한 뒤에만 저장한다. 먼저 저장하면 예전 백업의 암호를 덮어쓸 수 있다.
+    readonly.put_parameter(
+        args.profile,
+        ciphers[0],
+        BACKUP_PARAMETER,
+        "서버 운영 DB 백업 암호 (ops/database/connect-prod-backup.py)",
+    )
     print("S3 연결 완료. 전체 백업을 만듭니다. 창을 닫지 마세요.", flush=True)
     full_backup()
     print("PASS: S3에 전체 백업과 변경 기록이 있습니다. 백업 암호는 SSM에도 보관했습니다.")

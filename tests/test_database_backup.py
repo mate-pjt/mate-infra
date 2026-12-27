@@ -46,7 +46,7 @@ def test_backup_bucket_is_private_and_keeps_deleted_versions(pulumi_mocks):
     assert actions == {"s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"}
 
 
-def connect_with_failures(monkeypatch, failing, connected=False, running=False):
+def connect_with_failures(monkeypatch, failing, connected=False, running=False, used=False):
     """failing에 든 글자가 있는 서버 명령만 실패시키며 S3 연결을 실행하고, 호출 순서를 돌려준다."""
     module = load("connect-prod-backup")
     calls = []
@@ -57,6 +57,9 @@ def connect_with_failures(monkeypatch, failing, connected=False, running=False):
             "get-caller-identity": {"Account": "777171525176"},
             "list-buckets": {"Buckets": [{"Name": "mate-prod-database-backup-bucket-1"}]},
             "list-access-keys": {"AccessKeyMetadata": [{"AccessKeyId": "orphan"}]},
+            "get-access-key-last-used": {
+                "AccessKeyLastUsed": {"LastUsedDate": "2026-12-27"} if used else {}
+            },
             "list-users": {"Users": [{"UserName": "mate-prod-database-backup-user-1"}]},
             "create-access-key": {"AccessKey": {"AccessKeyId": "id", "SecretAccessKey": "secret"}},
         }[command[1]]
@@ -72,7 +75,7 @@ def connect_with_failures(monkeypatch, failing, connected=False, running=False):
         repo2 = "repo2-type=s3\n" if connected else ""
         return (
             f"[global]\nrepo1-cipher-pass=x\n{repo2}\n[mate]\n"
-            if script.startswith("cat /")
+            if script.startswith("if [ -f")
             else ""
         )
 
@@ -150,6 +153,23 @@ def test_unused_key_from_an_interrupted_run_is_deleted_first(monkeypatch):
     assert calls.index("delete-access-key orphan") < calls.index("create-access-key")
 
 
+def test_key_that_was_used_somewhere_is_never_deleted(monkeypatch):
+    module, calls = connect_with_failures(monkeypatch, [], used=True)
+    with pytest.raises(RuntimeError, match="이미 쓰인 접근 키"):
+        module.main()
+    assert not any(c.startswith("delete-access-key") or c == "create-access-key" for c in calls)
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_failed_connection_keeps_the_saved_passphrase(monkeypatch, connected):
+    """서버 암호로 S3를 열지 못하면 SSM의 암호를 바꾸지 않는다. 재실행은 오래 기다리지 않는다."""
+    module, calls = connect_with_failures(monkeypatch, ["stanza-create"], connected=connected)
+    with pytest.raises(RuntimeError):
+        module.main()
+    assert not any(call.startswith("ssm") for call in calls)
+    assert sum("stanza-create" in call for call in calls) == (1 if connected else 12)
+
+
 def test_running_backup_is_reported_before_anything_changes(monkeypatch):
     module, calls = connect_with_failures(monkeypatch, [], connected=True, running=True)
     with pytest.raises(RuntimeError, match="아직 돌고 있습니다"):
@@ -180,8 +200,10 @@ def test_partial_transfer_keeps_the_existing_config(monkeypatch, tmp_path):
     conf.write_text("original")
     scripts = []
     monkeypatch.setattr(module, "CONF", str(conf))
-    monkeypatch.setattr(module, "remote", lambda script, text: scripts.append(script))
+    monkeypatch.setattr(module, "remote", lambda script, text="": scripts.append(script))
+    monkeypatch.setattr(module, "PREVIOUS", f"{conf}.previous")
     module.write_conf("complete new text")
+    module.read_conf()
     command = [
         "bash",
         "-c",
@@ -191,4 +213,10 @@ def test_partial_transfer_keeps_the_existing_config(monkeypatch, tmp_path):
     assert conf.read_text() == "original"
     assert subprocess.run(command, input=b"complete new text", capture_output=True).returncode == 0
     assert conf.read_text() == "complete new text"
+    assert list(tmp_path.iterdir()) == [conf]
+    # 덮어쓰는 도중 서버가 꺼진 상태: 설정은 비었고 원본 사본만 남아 있다.
+    conf.write_text("")
+    Path(module.PREVIOUS).write_text("original")
+    result = subprocess.run(["bash", "-c", scripts[1]], capture_output=True, text=True)
+    assert result.stdout == conf.read_text() == "original"
     assert list(tmp_path.iterdir()) == [conf]
