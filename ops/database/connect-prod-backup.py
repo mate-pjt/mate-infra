@@ -106,7 +106,8 @@ def write_conf(text, *expected):
         f"{LOCKED} umask 077; new=$(mktemp /etc/mate/prod/postgres/.pgbackrest.XXXXXX); trap 'rm -f \"$new\"' EXIT;"
         f' cat > "$new"; echo "{digest}  $new" | sha256sum -c --status;'
         f' old=$(mktemp /etc/mate/prod/postgres/.pgbackrest.XXXXXX); trap \'rm -f "$new" "$old"\' EXIT;'
-        f' {RESTORE} sha256sum {CONF} | grep -qE "^({allowed}) " || exit 42;'
+        f" {RESTORE} now=$(sha256sum < {CONF});"
+        f' echo "$now" | grep -qE "^({allowed}) " || exit 42;'
         f' cat {CONF} > "$old"; sync "$old"; mv "$old" {PREVIOUS};'
         f' cat "$new" > {CONF}; sync {CONF}; rm {PREVIOUS}',
         text,

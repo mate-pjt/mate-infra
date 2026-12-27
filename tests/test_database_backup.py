@@ -263,6 +263,9 @@ def test_partial_transfer_keeps_the_existing_config(monkeypatch, tmp_path):
     # 다른 실행이 먼저 연결했으면 그 설정을 덮지 않는다.
     conf.write_text("other run")
     assert run(b"complete new text") == 42 and conf.read_text() == "other run"
+    # 설정 파일을 읽지 못하면 다른 실행 탓으로 보지 않는다(종료 코드 42가 아님).
+    conf.unlink()
+    assert run(b"complete new text") not in (0, 42)
     # 덮어쓰는 도중 서버가 꺼진 상태: 설정은 반쯤 쓰였고 원본 사본만 남아 있다.
     conf.write_text("half")
     previous.write_text("original")
