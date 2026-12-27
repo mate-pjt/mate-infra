@@ -138,7 +138,6 @@ def main():
         "compose/test-mailpit.yaml",
         "compose/proxy.yaml",
         "compose/test-database.yaml",
-        "compose/prod-database.yaml",
         "haproxy/haproxy.cfg",
     )
     routes = Path("/opt/mate/proxy/maps/routes.map")

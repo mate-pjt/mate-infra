@@ -38,5 +38,13 @@ docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate check
 docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate info
 ```
 
-- 지금 저장 위치는 같은 서버의 `mate_prod_postgres_backup` 볼륨이다. **서버 디스크가 고장 나면 함께 사라지므로, S3 저장소를 연결하기 전에는 운영으로 전환하지 않는다.**
-- 백업 암호는 `/etc/mate/prod/postgres/pgbackrest.conf`에 있다. 잃으면 백업을 풀 수 없으므로 전환 전에 서버 밖에도 보관한다.
+- 처음에는 같은 서버의 `mate_prod_postgres_backup` 볼륨에만 저장한다. **서버 디스크가 고장 나면 함께 사라지므로, S3를 연결하기 전에는 운영으로 전환하지 않는다.**
+- S3 버킷과 계정은 Pulumi `prod`의 `DatabaseBackup`이 만든다. 그다음 사용자 Mac에서 `python3 ops/database/connect-prod-backup.py --apply`를 한 번 실행하면 연결하고 확인까지 한다.
+- 백업 암호는 서버의 `/etc/mate/prod/postgres/pgbackrest.conf`와 SSM `/mate/prod/database-backup/cipher`에 있다. 둘 다 잃으면 백업을 풀 수 없다.
+- 백업 계정은 지운 파일의 이전 버전을 없앨 수 없다. 잘못 지워도 14일 안에는 되살린다.
+
+## 자료 옮기기
+
+- 읽기 전용 계정이 읽는 표는 mate-dev에서 달라진 묶음만 비교해 옮긴다.
+- 로그인 정보가 든 표와 번호표는 사용자 Mac에서 `python3 ops/database/copy-prod-secrets.py --apply`로 옮긴다. 앱 계정 비밀번호도 같은 값으로 맞춘다.
+- 전환할 때는 앱을 멈춘 뒤 두 가지를 한 번 더 실행해 마지막 변경까지 맞춘다.
