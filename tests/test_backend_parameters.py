@@ -106,8 +106,9 @@ def test_prod_database_config_publishes_app_only_with_verified_tls(pulumi_mocks,
     assert plain("spring.datasource.username") == "mate_prod_app"
     parsed = urlsplit(plain("spring.datasource.url").removeprefix("jdbc:"))
     assert parsed.scheme == "postgresql" and parsed.path == "/mate_prod"
-    assert parsed.hostname == "mate-prod-database-instance.example.internal"
-    assert parsed.port == 5432 and parsed.username is None and parsed.password is None
+    # 운영 백엔드는 같은 서버의 DB를 쓴다. RDS 주소가 다시 들어오면 옛 자료로 돌아간다.
+    assert (parsed.hostname, parsed.port) == ("localhost", 25432)
+    assert parsed.username is None and parsed.password is None
     assert parse_qs(parsed.query) == {
         "sslmode": ["verify-full"],
         "sslrootcert": ["/run/rds-ca-bundle.pem"],
