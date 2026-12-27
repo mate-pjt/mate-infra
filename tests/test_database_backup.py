@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -46,7 +47,20 @@ def test_backup_bucket_is_private_and_keeps_deleted_versions(pulumi_mocks):
     assert actions == {"s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"}
 
 
-def connect_with_failures(monkeypatch, failing, connected=False, running=False, used=False):
+def module_now():
+    """지금 시각을 AWS 형식으로 돌려준다."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def connect_with_failures(
+    monkeypatch,
+    failing,
+    connected=False,
+    running=False,
+    used=False,
+    created="2026-12-26T00:00:00+00:00",
+    error="InvalidAccessKeyId",
+):
     """failing에 든 글자가 있는 서버 명령만 실패시키며 S3 연결을 실행하고, 호출 순서를 돌려준다."""
     module = load("connect-prod-backup")
     calls = []
@@ -56,7 +70,9 @@ def connect_with_failures(monkeypatch, failing, connected=False, running=False, 
         return {
             "get-caller-identity": {"Account": "777171525176"},
             "list-buckets": {"Buckets": [{"Name": "mate-prod-database-backup-bucket-1"}]},
-            "list-access-keys": {"AccessKeyMetadata": [{"AccessKeyId": "orphan"}]},
+            "list-access-keys": {
+                "AccessKeyMetadata": [{"AccessKeyId": "orphan", "CreateDate": created}]
+            },
             "get-access-key-last-used": {
                 "AccessKeyLastUsed": {"LastUsedDate": "2026-12-27"} if used else {}
             },
@@ -75,9 +91,15 @@ def connect_with_failures(monkeypatch, failing, connected=False, running=False, 
         repo2 = "repo2-type=s3\n" if connected else ""
         return (
             f"[global]\nrepo1-cipher-pass=x\n{repo2}\n[mate]\n"
-            if script.startswith("if [ -f")
+            if script.endswith("pgbackrest.conf")
             else ""
         )
+
+    def run_remote(script, text="", timeout=600):
+        try:
+            return SimpleNamespace(returncode=0, stdout=module.remote(script, text), stderr="")
+        except RuntimeError:
+            return SimpleNamespace(returncode=1, stdout="", stderr=error)
 
     def run(command, **kwargs):
         calls.append(f"{command[4]} {command[-1]}")
@@ -89,6 +111,7 @@ def connect_with_failures(monkeypatch, failing, connected=False, running=False, 
     monkeypatch.setattr(module.readonly, "remove_leftover_requests", lambda: None)
     monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(module, "remote", remote)
+    monkeypatch.setattr(module, "run_remote", run_remote)
     monkeypatch.setattr(module.subprocess, "run", run)
     monkeypatch.setattr("sys.argv", ["connect", "--apply"])
     return module, calls
@@ -155,7 +178,7 @@ def test_unused_key_from_an_interrupted_run_is_deleted_first(monkeypatch):
 
 def test_key_that_was_used_somewhere_is_never_deleted(monkeypatch):
     module, calls = connect_with_failures(monkeypatch, [], used=True)
-    with pytest.raises(RuntimeError, match="이미 쓰인 접근 키"):
+    with pytest.raises(RuntimeError, match="쓰였거나"):
         module.main()
     assert not any(c.startswith("delete-access-key") or c == "create-access-key" for c in calls)
 
@@ -168,6 +191,22 @@ def test_failed_connection_keeps_the_saved_passphrase(monkeypatch, connected):
         module.main()
     assert not any(call.startswith("ssm") for call in calls)
     assert sum("stanza-create" in call for call in calls) == (1 if connected else 12)
+
+
+def test_key_just_made_elsewhere_is_never_deleted(monkeypatch):
+    """다른 Mac이 막 만든 키는 아직 쓰인 적이 없어도 지우지 않는다."""
+    module, calls = connect_with_failures(monkeypatch, [], created=module_now())
+    with pytest.raises(RuntimeError, match="한 시간 안에"):
+        module.main()
+    assert not any(c.startswith("delete-access-key") or c == "create-access-key" for c in calls)
+
+
+def test_wrong_settings_are_not_retried_like_a_new_key(monkeypatch):
+    """새 키가 퍼지지 않은 오류가 아니면 기다리지 않고 바로 되돌린다."""
+    module, calls = connect_with_failures(monkeypatch, ["stanza-create"], error="cipher mismatch")
+    with pytest.raises(RuntimeError, match="접근 키 삭제: 완료"):
+        module.main()
+    assert sum("stanza-create" in call for call in calls) == 1
 
 
 def test_running_backup_is_reported_before_anything_changes(monkeypatch):
@@ -197,26 +236,40 @@ def test_partial_transfer_keeps_the_existing_config(monkeypatch, tmp_path):
     """실제 셸로 돌려, 일부만 도착하면 원래 설정이 그대로인지 본다."""
     module = load("connect-prod-backup")
     conf = tmp_path / "pgbackrest.conf"
+    previous = tmp_path / "pgbackrest.conf.previous"
     conf.write_text("original")
     scripts = []
-    monkeypatch.setattr(module, "CONF", str(conf))
     monkeypatch.setattr(module, "remote", lambda script, text="": scripts.append(script))
-    monkeypatch.setattr(module, "PREVIOUS", f"{conf}.previous")
     module.write_conf("complete new text")
     module.read_conf()
-    command = [
-        "bash",
-        "-c",
-        "set -euo pipefail; " + scripts[0].replace("/etc/mate/prod/postgres", str(tmp_path)),
-    ]
-    assert subprocess.run(command, input=b"complete", capture_output=True).returncode != 0
+    write, read = (
+        [
+            "bash",
+            "-c",
+            "set -euo pipefail; " + script.replace("/etc/mate/prod/postgres", str(tmp_path)),
+        ]
+        for script in scripts
+    )
+
+    def files():
+        return sorted(path.name for path in tmp_path.iterdir() if path.name != ".connect.lock")
+
+    assert subprocess.run(write, input=b"complete", capture_output=True).returncode != 0
     assert conf.read_text() == "original"
-    assert subprocess.run(command, input=b"complete new text", capture_output=True).returncode == 0
+    assert subprocess.run(write, input=b"complete new text", capture_output=True).returncode == 0
     assert conf.read_text() == "complete new text"
-    assert list(tmp_path.iterdir()) == [conf]
-    # 덮어쓰는 도중 서버가 꺼진 상태: 설정은 비었고 원본 사본만 남아 있다.
-    conf.write_text("")
-    Path(module.PREVIOUS).write_text("original")
-    result = subprocess.run(["bash", "-c", scripts[1]], capture_output=True, text=True)
+    assert files() == [conf.name]
+    # 덮어쓰는 도중 서버가 꺼진 상태: 설정은 반쯤 쓰였고 원본 사본만 남아 있다.
+    conf.write_text("half")
+    previous.write_text("original")
+    # 이때 되돌리기 쓰기가 또 끊겨도 원본 사본은 그대로 남는다.
+    assert subprocess.run(write, input=b"complete", capture_output=True).returncode != 0
+    assert previous.read_text() == "original"
+    result = subprocess.run(read, capture_output=True, text=True)
     assert result.stdout == conf.read_text() == "original"
-    assert list(tmp_path.iterdir()) == [conf]
+    assert files() == [conf.name]
+    # 사본이 남은 채로 새로 쓰면, 반쯤 쓰인 설정이 아니라 원본을 사본으로 삼는다.
+    conf.write_text("half")
+    previous.write_text("original")
+    assert subprocess.run(write, input=b"complete new text", capture_output=True).returncode == 0
+    assert conf.read_text() == "complete new text" and files() == [conf.name]

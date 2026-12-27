@@ -14,9 +14,11 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import re
 import shlex
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 
 HOST = "mate-service"
@@ -24,6 +26,10 @@ CONF = "/etc/mate/prod/postgres/pgbackrest.conf"
 PREVIOUS = f"{CONF}.previous"
 BACKUP_PARAMETER = "/mate/prod/database-backup/cipher"
 PREFIX = "mate-prod-database-backup"
+# 여러 Mac에서 동시에 실행해도 서버 설정은 한 번에 하나만 읽고 쓴다.
+LOCKED = "exec 9>/etc/mate/prod/postgres/.connect.lock; flock -w 120 9;"
+# 새 접근 키가 아직 퍼지지 않았을 때 S3가 내는 오류. 이것만 기다렸다 다시 해 본다.
+NOT_YET = re.compile(r"InvalidAccessKeyId|SignatureDoesNotMatch|AccessDenied|\b403\b")
 PGBACKREST = "docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate"
 
 _spec = importlib.util.spec_from_file_location(
@@ -51,15 +57,20 @@ repo2-block=y
 """
 
 
-def remote(script, text="", timeout=600):
-    """mate-service에서 root로 실행한다. 비밀값은 표준 입력으로만 넘긴다."""
-    result = subprocess.run(
+def run_remote(script, text="", timeout=600):
+    """mate-service에서 root로 실행하고 결과를 그대로 돌려준다. 비밀값은 표준 입력으로만 넘긴다."""
+    return subprocess.run(
         ["ssh", HOST, "sudo bash -c " + shlex.quote(f"set -euo pipefail; {script}")],
         input=text,
         capture_output=True,
         text=True,
         timeout=timeout,
     )
+
+
+def remote(script, text="", timeout=600):
+    """run_remote와 같지만 실패하면 출력 없이 멈춘다."""
+    result = run_remote(script, text, timeout)
     if result.returncode:
         raise RuntimeError("서버 작업 실패. 비밀값 보호를 위해 상세 출력은 생략했습니다.")
     return result.stdout
@@ -73,17 +84,23 @@ def only(names, what):
     return found[0]
 
 
+# 원본 사본이 남아 있으면 설정을 그 내용으로 되돌린다. 사본은 되돌리기가 끝난 뒤에만 지운다.
+RESTORE = f"if [ -f {PREVIOUS} ]; then cat {PREVIOUS} > {CONF}; sync {CONF}; rm {PREVIOUS}; fi;"
+
+
 def write_conf(text):
     """백업 설정을 바꾼다. 전송이 끊겨도 원래 설정이 남도록, 다 받은 것을 확인한 뒤에만 옮겨 쓴다.
 
     컨테이너가 같은 파일을 보고 있으므로 파일을 바꿔 끼우지 않고 내용만 다시 쓴다. 쓰는 도중 서버가 꺼져도
-    되살릴 수 있게 원본 사본(PREVIOUS)을 먼저 두고, 다 쓴 뒤 지운다.
+    되살릴 수 있게 원본 사본(PREVIOUS)을 먼저 두고, 다 쓴 뒤 지운다. 사본이 이미 있으면 앞선 쓰기가 끊긴
+    것이므로 사본을 덮지 않고 먼저 되살린다.
     """
     digest = hashlib.sha256(text.encode()).hexdigest()
     remote(
-        "umask 077; new=$(mktemp /etc/mate/prod/postgres/.pgbackrest.XXXXXX); trap 'rm -f \"$new\"' EXIT;"
+        f"{LOCKED} umask 077; new=$(mktemp /etc/mate/prod/postgres/.pgbackrest.XXXXXX); trap 'rm -f \"$new\"' EXIT;"
         f' cat > "$new"; echo "{digest}  $new" | sha256sum -c --status;'
         f' old=$(mktemp /etc/mate/prod/postgres/.pgbackrest.XXXXXX); trap \'rm -f "$new" "$old"\' EXIT;'
+        f" {RESTORE}"
         f' cat {CONF} > "$old"; sync "$old"; mv "$old" {PREVIOUS};'
         f' cat "$new" > {CONF}; sync {CONF}; rm {PREVIOUS}',
         text,
@@ -92,9 +109,7 @@ def write_conf(text):
 
 def read_conf():
     """백업 설정을 읽는다. 앞선 실행이 쓰는 도중 끊겨 원본 사본이 남아 있으면 먼저 되살린다."""
-    return remote(
-        f"if [ -f {PREVIOUS} ]; then cat {PREVIOUS} > {CONF}; sync {CONF}; rm {PREVIOUS}; fi; cat {CONF}"
-    )
+    return remote(f"{LOCKED} {RESTORE} cat {CONF}")
 
 
 def backup_running():
@@ -106,13 +121,12 @@ def backup_running():
 def check_repository(attempts=1):
     """저장소를 준비하고 변경 기록이 실제로 저장되는지 확인한다. 여러 번 해도 된다."""
     for remaining in range(attempts - 1, -1, -1):
-        try:
-            remote(f"{PGBACKREST} stanza-create >/dev/null; {PGBACKREST} check >/dev/null")
+        result = run_remote(f"{PGBACKREST} stanza-create >/dev/null; {PGBACKREST} check >/dev/null")
+        if not result.returncode:
             return
-        except RuntimeError:
-            if not remaining:
-                raise
-            time.sleep(10)
+        if not remaining or not NOT_YET.search(result.stderr + result.stdout):
+            raise RuntimeError("S3 저장소 확인 실패. 비밀값 보호를 위해 상세 출력은 생략했습니다.")
+        time.sleep(10)
 
 
 def attempt(action):
@@ -122,6 +136,11 @@ def attempt(action):
         return True
     except Exception:
         return False
+
+
+def parse_time(text):
+    """AWS가 주는 시각(예: 2026-12-27T13:00:00+00:00)을 초로 바꾼다."""
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
 
 
 def delete_key(profile, user, key_id):
@@ -139,14 +158,17 @@ def connect(profile, conf, cipher):
 
     bucket = only([b["Name"] for b in aws("s3api", "list-buckets")["Buckets"]], "버킷")
     user = only([u["UserName"] for u in aws("iam", "list-users")["Users"]], "계정")
-    # 한 번도 쓰이지 않은 키는 앞서 중단된 실행이 남긴 것이라 지운다. 쓰인 적이 있으면 사람이 확인하게 멈춘다.
+    # 한 시간이 넘도록 한 번도 쓰이지 않은 키는 앞서 중단된 실행이 남긴 것이라 지운다.
+    # 쓰인 적이 있거나 막 만든 키는 다른 곳에서 쓰거나 실행 중일 수 있어 사람이 확인하게 멈춘다.
     keys = aws("iam", "list-access-keys", "--user-name", user)["AccessKeyMetadata"]
     ids = [key["AccessKeyId"] for key in keys]
-    for key_id in ids:
-        used = aws("iam", "get-access-key-last-used", "--access-key-id", key_id)
-        if "LastUsedDate" in used["AccessKeyLastUsed"]:
+    for key in keys:
+        used = aws("iam", "get-access-key-last-used", "--access-key-id", key["AccessKeyId"])
+        fresh = time.time() - parse_time(key["CreateDate"]) < 3600
+        if fresh or "LastUsedDate" in used["AccessKeyLastUsed"]:
             raise RuntimeError(
-                f"계정 {user}에 이미 쓰인 접근 키가 있습니다. 다른 곳에서 쓰는지 확인하고, 안 쓰면 지운 뒤 다시 실행하세요."
+                f"계정 {user}에 쓰였거나 한 시간 안에 만든 접근 키가 있습니다. 다른 Mac에서 실행 중이 아닌지,"
+                " 다른 곳에서 쓰는지 확인하고, 안 쓰면 지운 뒤 다시 실행하세요."
             )
     for key_id in ids:
         delete_key(profile, user, key_id)
