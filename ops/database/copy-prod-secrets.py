@@ -92,8 +92,10 @@ def copy_script(host, tables):
         host, "pg_dump", "--data-only", "--no-owner", *(f"--table=public.{t}" for t in tables)
     )
     # 번호표(setval)는 되돌릴 수 없으므로 여기서는 빼고, 표가 확정된 뒤에 맞춘다.
+    # pg_dump는 search_path를 비우는데, 그러면 표의 검사 조건이 부르는 함수가 다른 함수를 찾지 못한다. 그 줄도 뺀다.
+    skip = "/^SELECT pg_catalog.setval(/d; /^SELECT pg_catalog.set_config('search_path'/d"
     return (
-        f"{{ printf %s {shlex.quote(begin)} && {dump} </dev/null | sed '/^SELECT pg_catalog.setval(/d'"
+        f"{{ printf %s {shlex.quote(begin)} && {dump} </dev/null | sed {shlex.quote(skip)}"
         f" && printf %s {shlex.quote(TRIGGERS_ON + 'COMMIT;')}; }} | {LOCAL} >/dev/null"
     )
 

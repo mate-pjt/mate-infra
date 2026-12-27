@@ -24,6 +24,8 @@ def test_copy_script_commits_only_after_a_complete_dump():
     # 항상 켜지는 트리거는 자료를 받기 전에 끄고 확정하기 전에 같은 상태로 되돌린다(2026-12-27 복사 실패).
     assert script.index("DISABLE TRIGGER") < script.index("pg_dump")
     assert script.index("pg_dump") < script.index("ENABLE ALWAYS TRIGGER") < script.index("COMMIT;")
+    # 검사 조건 함수가 public의 다른 함수를 찾을 수 있도록 pg_dump가 비우는 search_path를 적용하지 않는다.
+    assert "set_config" in script.split("| sed ")[1].split(" && ")[0]
     assert "PGPASSWORD=" not in script
     assert "pg_sequences" not in script
     assert "pg_sequences" in module.sequence_script("db.example")
