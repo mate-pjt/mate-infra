@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -45,7 +46,7 @@ def test_backup_bucket_is_private_and_keeps_deleted_versions(pulumi_mocks):
     assert actions == {"s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"}
 
 
-def connect_with_failures(monkeypatch, failing, connected=False):
+def connect_with_failures(monkeypatch, failing, connected=False, running=False):
     """failing에 든 글자가 있는 서버 명령만 실패시키며 S3 연결을 실행하고, 호출 순서를 돌려준다."""
     module = load("connect-prod-backup")
     calls = []
@@ -55,6 +56,7 @@ def connect_with_failures(monkeypatch, failing, connected=False):
         return {
             "get-caller-identity": {"Account": "777171525176"},
             "list-buckets": {"Buckets": [{"Name": "mate-prod-database-backup-bucket-1"}]},
+            "list-access-keys": {"AccessKeyMetadata": [{"AccessKeyId": "orphan"}]},
             "list-users": {"Users": [{"UserName": "mate-prod-database-backup-user-1"}]},
             "create-access-key": {"AccessKey": {"AccessKeyId": "id", "SecretAccessKey": "secret"}},
         }[command[1]]
@@ -63,6 +65,8 @@ def connect_with_failures(monkeypatch, failing, connected=False):
         calls.append(script)
         if any(word in script for word in failing):
             raise RuntimeError("서버 실패")
+        if script.endswith("--output=json info") and "--repo=2" not in script:
+            return json.dumps([{"status": {"lock": {"backup": {"held": running}}}}])
         if "info" in script:
             return json.dumps([{"backup": [{"type": "full", "error": False}]}])
         repo2 = "repo2-type=s3\n" if connected else ""
@@ -73,11 +77,14 @@ def connect_with_failures(monkeypatch, failing, connected=False):
         )
 
     def run(command, **kwargs):
-        calls.append(command[4])
+        calls.append(f"{command[4]} {command[-1]}")
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(module.readonly.bootstrap, "aws", aws)
-    monkeypatch.setattr(module.readonly, "_put_parameter_file", lambda *a: None)
+    monkeypatch.setattr(module.readonly, "put_parameter", lambda *a: calls.append("ssm " + a[1]))
+    monkeypatch.setattr(module.readonly, "hold_single_run_lock", lambda: None)
+    monkeypatch.setattr(module.readonly, "remove_leftover_requests", lambda: None)
+    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(module, "remote", remote)
     monkeypatch.setattr(module.subprocess, "run", run)
     monkeypatch.setattr("sys.argv", ["connect", "--apply"])
@@ -88,14 +95,14 @@ def test_s3_connection_ends_with_a_full_backup_in_s3(monkeypatch):
     module, calls = connect_with_failures(monkeypatch, [])
     module.main()
     assert any("--repo=2 --type=full backup" in call for call in calls)
-    assert "delete-access-key" not in calls
+    assert "delete-access-key id" not in calls
 
 
 def test_s3_failure_deletes_key_even_when_config_cannot_be_restored(monkeypatch):
-    module, calls = connect_with_failures(monkeypatch, ["cat >"])
+    module, calls = connect_with_failures(monkeypatch, ["sha256sum"])
     with pytest.raises(RuntimeError, match="접근 키 삭제: 완료.*되돌리기: 실패"):
         module.main()
-    assert "delete-access-key" in calls
+    assert "delete-access-key id" in calls
 
 
 def test_failed_first_backup_can_be_retried_without_reconnecting(monkeypatch):
@@ -103,14 +110,15 @@ def test_failed_first_backup_can_be_retried_without_reconnecting(monkeypatch):
     module, calls = connect_with_failures(monkeypatch, ["backup"])
     with pytest.raises(RuntimeError, match="다시 실행"):
         module.main()
-    assert "delete-access-key" not in calls
+    assert "delete-access-key id" not in calls
 
 
 def test_config_is_restored_even_when_key_deletion_times_out(monkeypatch):
     module, calls = connect_with_failures(monkeypatch, ["stanza-create"])
 
-    def timeout(*args, **kwargs):
-        raise module.subprocess.TimeoutExpired("aws", 45)
+    def timeout(command, **kwargs):
+        if command[-1] == "id":
+            raise module.subprocess.TimeoutExpired("aws", 45)
 
     monkeypatch.setattr(module.subprocess, "run", timeout)
     with pytest.raises(RuntimeError, match="접근 키 삭제: 실패.*되돌리기: 완료"):
@@ -128,8 +136,59 @@ def test_interrupted_connection_finishes_the_check_before_backup(monkeypatch):
     module, calls = connect_with_failures(monkeypatch, [], connected=True)
     module.main()
     assert "create-access-key" not in calls
+    assert "ssm x" in calls
     order = [
         next(i for i, c in enumerate(calls) if word in c)
         for word in ("stanza-create", "full backup")
     ]
     assert order == sorted(order)
+
+
+def test_unused_key_from_an_interrupted_run_is_deleted_first(monkeypatch):
+    module, calls = connect_with_failures(monkeypatch, [])
+    module.main()
+    assert calls.index("delete-access-key orphan") < calls.index("create-access-key")
+
+
+def test_running_backup_is_reported_before_anything_changes(monkeypatch):
+    module, calls = connect_with_failures(monkeypatch, [], connected=True, running=True)
+    with pytest.raises(RuntimeError, match="아직 돌고 있습니다"):
+        module.main()
+    assert not any("stanza-create" in call or call.startswith("ssm") for call in calls)
+
+
+def test_new_key_gets_time_to_become_usable(monkeypatch):
+    """새 키가 처음 두 번 거절돼도 되돌리지 않고 연결한다."""
+    module, calls = connect_with_failures(monkeypatch, [])
+    original, rejected = module.remote, []
+
+    def remote(script, *args, **kwargs):
+        if "stanza-create" in script and len(rejected) < 2:
+            rejected.append(script)
+            raise RuntimeError("거절")
+        return original(script, *args, **kwargs)
+
+    monkeypatch.setattr(module, "remote", remote)
+    module.main()
+    assert "delete-access-key id" not in calls
+
+
+def test_partial_transfer_keeps_the_existing_config(monkeypatch, tmp_path):
+    """실제 셸로 돌려, 일부만 도착하면 원래 설정이 그대로인지 본다."""
+    module = load("connect-prod-backup")
+    conf = tmp_path / "pgbackrest.conf"
+    conf.write_text("original")
+    scripts = []
+    monkeypatch.setattr(module, "CONF", str(conf))
+    monkeypatch.setattr(module, "remote", lambda script, text: scripts.append(script))
+    module.write_conf("complete new text")
+    command = [
+        "bash",
+        "-c",
+        "set -euo pipefail; " + scripts[0].replace("/etc/mate/prod/postgres", str(tmp_path)),
+    ]
+    assert subprocess.run(command, input=b"complete", capture_output=True).returncode != 0
+    assert conf.read_text() == "original"
+    assert subprocess.run(command, input=b"complete new text", capture_output=True).returncode == 0
+    assert conf.read_text() == "complete new text"
+    assert list(tmp_path.iterdir()) == [conf]

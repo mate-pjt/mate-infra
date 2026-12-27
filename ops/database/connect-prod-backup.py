@@ -11,10 +11,12 @@
 """
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import shlex
 import subprocess
+import time
 from pathlib import Path
 
 HOST = "mate-service"
@@ -70,9 +72,36 @@ def only(names, what):
     return found[0]
 
 
+def write_conf(text):
+    """백업 설정을 바꾼다. 전송이 끊겨도 원래 설정이 남도록, 다 받은 것을 확인한 뒤에만 옮겨 쓴다.
+
+    컨테이너가 같은 파일을 보고 있으므로 파일을 바꿔 끼우지 않고 내용만 다시 쓴다.
+    """
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    remote(
+        "umask 077; new=$(mktemp /etc/mate/prod/postgres/.pgbackrest.XXXXXX); trap 'rm -f \"$new\"' EXIT;"
+        f' cat > "$new"; echo "{digest}  $new" | sha256sum -c --status; cat "$new" > {CONF}',
+        text,
+    )
+
+
+def backup_running():
+    """서버에서 다른 백업이 돌고 있는지 본다."""
+    info = json.loads(remote(f"{PGBACKREST} --output=json info"))
+    return bool(info) and info[0]["status"]["lock"]["backup"]["held"]
+
+
 def check_repository():
     """저장소를 준비하고 변경 기록이 실제로 저장되는지 확인한다. 여러 번 해도 된다."""
-    remote(f"{PGBACKREST} stanza-create >/dev/null; {PGBACKREST} check >/dev/null")
+    # 새 접근 키가 AWS 전체에 퍼지는 데 시간이 걸려, 정상이어도 처음 몇 번은 거절될 수 있다.
+    for remaining in range(11, -1, -1):
+        try:
+            remote(f"{PGBACKREST} stanza-create >/dev/null; {PGBACKREST} check >/dev/null")
+            return
+        except RuntimeError:
+            if not remaining:
+                raise
+            time.sleep(10)
 
 
 def attempt(action):
@@ -84,46 +113,32 @@ def attempt(action):
         return False
 
 
-def connect(profile, conf):
-    """백업 암호를 보관하고 접근 키를 만들어 S3 저장소를 서버 설정에 넣는다. 실패하면 되돌린다."""
+def delete_key(profile, user, key_id):
+    """백업 계정의 접근 키를 지운다."""
+    command = ["aws", "--profile", profile, "iam", "delete-access-key"]
+    command += ["--user-name", user, "--access-key-id", key_id]
+    subprocess.run(command, capture_output=True, timeout=45, check=True)
+
+
+def connect(profile, conf, cipher):
+    """접근 키를 만들어 S3 저장소를 서버 설정에 넣는다. 실패하면 되돌린다."""
 
     def aws(*command):
         return readonly.bootstrap.aws(profile, *command)
 
-    if conf.count("\n[mate]\n") != 1:
-        raise RuntimeError("백업 설정 파일이 예상한 모양이 아닙니다.")
-    cipher = next(
-        line.partition("=")[2]
-        for line in conf.splitlines()
-        if line.startswith("repo1-cipher-pass=")
-    )
     bucket = only([b["Name"] for b in aws("s3api", "list-buckets")["Buckets"]], "버킷")
     user = only([u["UserName"] for u in aws("iam", "list-users")["Users"]], "계정")
-    readonly._put_parameter_file(
-        profile,
-        json.dumps(
-            {
-                "Name": BACKUP_PARAMETER,
-                "Value": cipher,
-                "Type": "SecureString",
-                "Overwrite": True,
-                "Description": "서버 운영 DB 백업 암호 (ops/database/connect-prod-backup.py)",
-            }
-        ),
-    )
+    # 서버에 S3 설정이 없으므로 남아 있는 키는 앞서 중단된 실행이 만든 것이다. 쓰는 곳이 없어 지운다.
+    for old in aws("iam", "list-access-keys", "--user-name", user)["AccessKeyMetadata"]:
+        delete_key(profile, user, old["AccessKeyId"])
     key = aws("iam", "create-access-key", "--user-name", user)["AccessKey"]
     added = repo_settings(bucket, key["AccessKeyId"], key["SecretAccessKey"], cipher)
-    delete_key = ["aws", "--profile", profile, "iam", "delete-access-key", "--user-name", user]
-    delete_key += ["--access-key-id", key["AccessKeyId"]]
-    # 컨테이너가 같은 파일을 보고 있으므로 파일을 바꿔 끼우지 않고 내용만 다시 쓴다.
     try:
-        remote(f"cat > {CONF}", conf.replace("\n[mate]\n", f"\n{added}[mate]\n"))
+        write_conf(conf.replace("\n[mate]\n", f"\n{added}[mate]\n"))
         check_repository()
     except Exception:
-        deleted = attempt(
-            lambda: subprocess.run(delete_key, capture_output=True, timeout=45, check=True)
-        )
-        restored = attempt(lambda: remote(f"cat > {CONF}", conf))
+        deleted = attempt(lambda: delete_key(profile, user, key["AccessKeyId"]))
+        restored = attempt(lambda: write_conf(conf))
         raise RuntimeError(
             "S3 연결 확인에 실패했습니다."
             f" 접근 키 삭제: {'완료' if deleted else f'실패(계정 {user}의 키를 직접 지우세요)'},"
@@ -154,9 +169,27 @@ def main():
     account = readonly.bootstrap.aws(args.profile, "sts", "get-caller-identity")["Account"]
     if account != "777171525176":
         raise RuntimeError("Mate AWS 계정이 아닙니다.")
+    lock = readonly.hold_single_run_lock()  # noqa: F841 - 프로세스가 끝날 때까지 잠금을 쥔다.
+    readonly.remove_leftover_requests()
     conf = remote(f"cat {CONF}")
+    if conf.count("\n[mate]\n") != 1:
+        raise RuntimeError("백업 설정 파일이 예상한 모양이 아닙니다.")
+    if backup_running():
+        raise RuntimeError(
+            "서버에서 백업이 아직 돌고 있습니다. 끝난 뒤 같은 명령을 다시 실행하세요."
+        )
+    ciphers = [line.partition("=")[2] for line in conf.splitlines() if "-cipher-pass=" in line]
+    if len(set(ciphers)) != 1:
+        raise RuntimeError("백업 설정 파일의 암호가 예상과 다릅니다.")
+    # 다시 실행할 때도 저장해, 아래 PASS가 나오면 SSM의 암호가 지금 쓰는 암호와 같게 한다.
+    readonly.put_parameter(
+        args.profile,
+        ciphers[0],
+        BACKUP_PARAMETER,
+        "서버 운영 DB 백업 암호 (ops/database/connect-prod-backup.py)",
+    )
     if "\nrepo2-" not in conf:
-        connect(args.profile, conf)
+        connect(args.profile, conf, ciphers[0])
     elif not attempt(check_repository):
         raise RuntimeError(
             f"서버에 S3 설정이 있지만 연결되지 않습니다. {CONF}의 repo2 줄과 백업 계정의 접근 키를 확인하세요."

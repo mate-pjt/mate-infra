@@ -133,7 +133,12 @@ VERIFY_SQL = f"""SELECT current_user = '{READONLY_ROLE}'
 """
 
 
-def put_parameter(profile, password):
+def put_parameter(
+    profile,
+    password,
+    name=READONLY_PARAMETER,
+    description="운영 DB 분석용 읽기 전용 계정 비밀번호 (ops/database/readonly-prod.py)",
+):
     """비밀번호를 명령 인자 대신 권한 600 임시 파일로 넘겨 SSM SecureString에 덮어쓴다.
 
     Mac의 AWS CLI는 file:///dev/stdin이나 file:///dev/fd/N 입력을 읽지 못해(Invalid JSON) 임시 파일을 쓴다.
@@ -143,11 +148,11 @@ def put_parameter(profile, password):
     """
     body = json.dumps(
         {
-            "Name": READONLY_PARAMETER,
+            "Name": name,
             "Value": password,
             "Type": "SecureString",
             "Overwrite": True,
-            "Description": "운영 DB 분석용 읽기 전용 계정 비밀번호 (ops/database/readonly-prod.py)",
+            "Description": description,
         }
     )
 
