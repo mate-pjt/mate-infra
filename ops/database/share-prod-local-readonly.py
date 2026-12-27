@@ -68,6 +68,8 @@ def ssh(command, text):
         ["ssh", "mate-service", command], input=text, capture_output=True, text=True, timeout=120
     )
     if result.returncode:
+        if "readonly check failed" in result.stderr:
+            raise SystemExit("권한이 예상과 달라 아무것도 바꾸지 않았습니다.")
         raise SystemExit("실패했습니다. 비밀값 보호를 위해 상세 출력은 생략했습니다.")
     return result.stdout
 
@@ -76,16 +78,16 @@ def confirm_login(login, check):
     """실제로 접속해 확인한다. 틀리거나 시간을 넘기면 계정을 막고 열린 연결도 끊는다."""
     try:
         verified = ssh(login, check).strip() == "t"
-    except (SystemExit, subprocess.TimeoutExpired):
+    except (SystemExit, subprocess.SubprocessError, OSError):
         verified = False
     if verified:
         return
     try:
         ssh(LOCAL, BLOCK)
-    except (SystemExit, subprocess.TimeoutExpired):
+    except (SystemExit, subprocess.SubprocessError, OSError):
         raise SystemExit(
-            "접속 확인에 실패했고 계정도 막지 못했습니다. mate-service에서 mate_admin으로"
-            " ALTER ROLE mate_prod_readonly NOLOGIN; 을 직접 실행하세요."
+            "접속 확인에 실패했고 계정도 막지 못했습니다. mate-service에서 mate_admin으로 다음을 직접 실행하세요: "
+            + " ".join(BLOCK.split())
         ) from None
     raise SystemExit("접속 확인에 실패해 서버 DB의 읽기 전용 계정을 막았습니다.")
 

@@ -24,8 +24,8 @@ def test_copy_script_commits_only_after_a_complete_dump():
     # 항상 켜지는 트리거는 자료를 받기 전에 끄고 확정하기 전에 같은 상태로 되돌린다(2026-12-27 복사 실패).
     assert script.index("DISABLE TRIGGER") < script.index("pg_dump")
     assert script.index("pg_dump") < script.index("ENABLE ALWAYS TRIGGER") < script.index("COMMIT;")
-    # 검사 조건 함수가 public의 다른 함수를 찾을 수 있도록 pg_dump가 비우는 search_path를 적용하지 않는다.
-    assert "set_config" in script.split("| sed ")[1].split(" && ")[0]
+    # 트리거와 검사 조건 함수는 관리자가 아니라 표 주인(앱 계정) 권한으로 돈다.
+    assert script.index("SET LOCAL ROLE mate_prod_app") < script.index("DISABLE TRIGGER")
     assert "PGPASSWORD=" not in script
     assert "pg_sequences" not in script
     assert "pg_sequences" in module.sequence_script("db.example")
@@ -60,6 +60,51 @@ def test_readonly_precheck_keeps_every_condition_except_tls():
     sql = load("share-prod-local-readonly").precheck_sql(verify)
     assert "IS NOT TRUE" in sql and "pg_stat_ssl" not in sql
     assert sql.count("has_table_privilege") == verify.count("has_table_privilege")
+
+
+def test_copy_filter_drops_settings_but_keeps_table_rows():
+    """번호표와 search_path 설정만 빼고, 표 자료 안의 같은 글자는 그대로 둔다(실제 셸로 실행)."""
+    script = load("copy-prod-secrets").copy_script("db.example", ["accounts"])
+    awk = script.split(" | ")[1].split(" && ")[0]
+    dump = (
+        "SELECT pg_catalog.set_config('search_path', '', false);\n"
+        "COPY public.accounts (note) FROM stdin;\n"
+        "SELECT pg_catalog.set_config('search_path'\n"
+        "SELECT pg_catalog.setval('x', 1);\n"
+        "\\.\n"
+        "SELECT pg_catalog.setval('public.accounts_id_seq', 3, true);\n"
+    )
+    out = subprocess.run(
+        ["bash", "-c", awk], input=dump, capture_output=True, text=True, check=True
+    )
+    assert out.stdout == (
+        "COPY public.accounts (note) FROM stdin;\n"
+        "SELECT pg_catalog.set_config('search_path'\n"
+        "SELECT pg_catalog.setval('x', 1);\n"
+        "\\.\n"
+    )
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("ssh", 120), OSError("ssh")])
+def test_readonly_login_is_blocked_on_any_ssh_failure(monkeypatch, error):
+    """ssh 자체가 실행되지 않아도 계정을 막고, 막지 못하면 기존 연결 종료까지 직접 할 명령을 알려 준다."""
+    module = load("share-prod-local-readonly")
+
+    def ssh(command, text):
+        raise error
+
+    monkeypatch.setattr(module, "ssh", ssh)
+    with pytest.raises(SystemExit, match="pg_terminate_backend"):
+        module.confirm_login("login", "check")
+
+
+def test_readonly_grant_explains_a_permission_mismatch(monkeypatch):
+    """미리 검사에서 권한이 달라 취소되면 아무것도 바뀌지 않았다고 따로 알려 준다."""
+    module = load("share-prod-local-readonly")
+    failed = subprocess.CompletedProcess([], 3, "", "ERROR:  readonly check failed")
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **k: failed)
+    with pytest.raises(SystemExit, match="아무것도 바꾸지 않았습니다"):
+        module.ssh("psql", "sql")
 
 
 @pytest.mark.parametrize("block_fails", [False, True])

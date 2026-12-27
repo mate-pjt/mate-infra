@@ -85,17 +85,19 @@ END $$;
 
 def copy_script(host, tables):
     """표를 비우고 다시 채우는 일을 한 번에 하는 셸 스크립트. 다 받지 못하면 COMMIT을 보내지 않는다."""
+    # 자동 동작과 검사 조건 함수가 관리자 권한으로 돌지 않게 표 주인(앱 계정)으로 넣는다.
     begin = "BEGIN; SET LOCAL session_replication_role = replica; SET LOCAL lock_timeout = '30s';\n"
+    begin += "SET LOCAL ROLE mate_prod_app;\n"
     begin += TRIGGERS_OFF
     begin += "".join(f"DELETE FROM public.{table};\n" for table in tables)
     dump = rds_command(
         host, "pg_dump", "--data-only", "--no-owner", *(f"--table=public.{t}" for t in tables)
     )
-    # 번호표(setval)는 되돌릴 수 없으므로 여기서는 빼고, 표가 확정된 뒤에 맞춘다.
-    # pg_dump는 search_path를 비우는데, 그러면 표의 검사 조건이 부르는 함수가 다른 함수를 찾지 못한다. 그 줄도 뺀다.
-    skip = "/^SELECT pg_catalog.setval(/d; /^SELECT pg_catalog.set_config('search_path'/d"
+    # 번호표(setval)는 되돌릴 수 없으므로 빼고, 표가 확정된 뒤에 맞춘다. pg_dump가 비우는 search_path도
+    # 빼야 검사 조건 함수가 public의 다른 함수를 찾는다. 표 자료(COPY ... \\.) 안의 줄은 건드리지 않는다.
+    skip = r"""awk '/^COPY .* FROM stdin;$/{c=1} c{print; if (/^\\\.$/) c=0; next} /^SELECT pg_catalog\.(setval|set_config)\(/{next} {print}'"""
     return (
-        f"{{ printf %s {shlex.quote(begin)} && {dump} </dev/null | sed {shlex.quote(skip)}"
+        f"{{ printf %s {shlex.quote(begin)} && {dump} </dev/null | {skip}"
         f" && printf %s {shlex.quote(TRIGGERS_ON + 'COMMIT;')}; }} | {LOCAL} >/dev/null"
     )
 
