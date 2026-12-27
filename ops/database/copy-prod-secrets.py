@@ -4,12 +4,14 @@
 
 - 앱 비밀번호를 SSM에서 받아 서버 DB의 앱 계정에도 같은 비밀번호를 건다. 앱 설정의 비밀번호는 바꾸지 않아도 된다.
 - 비밀번호는 ssh 표준 입력으로만 넘기고 화면·파일·명령 인자에 남기지 않는다.
-- AWS DB는 읽기만 한다. 서버 DB는 한 번에 바꾸므로, 중간에 실패하면 아무것도 바뀌지 않는다.
+- AWS DB는 읽기만 한다. 표는 한 번에 바꾸므로 받다가 끊기면 표 내용은 그대로다. 번호표는 표를 바꾼 뒤에 맞춘다.
+- 옮긴 내용이 AWS와 모두 같을 때만 PASS를 낸다. 앱이 켜져 있으면 그 사이 바뀐 표가 있을 수 있다.
 - 이미 서버 DB로 전환했으면 새 자료를 AWS의 옛 자료로 덮지 않도록 멈춘다.
 """
 
 import argparse
 import importlib.util
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -55,6 +57,15 @@ def rds_command(host, *command):
     return shlex.join(docker)
 
 
+def checked_tables(names):
+    """관리자 SQL에 넣어도 되는 표 이름만 통과시킨다. 비어 있으면 pg_dump가 전체를 받으므로 멈춘다."""
+    if not names:
+        raise RuntimeError("옮길 표가 없습니다. 읽기 전용 계정의 권한을 확인하세요.")
+    if not all(re.fullmatch(r"[a-z_][a-z0-9_]*", name) for name in names):
+        raise RuntimeError("예상하지 못한 표 이름이 있어 멈춥니다.")
+    return names
+
+
 def copy_script(host, tables):
     """표를 비우고 다시 채우는 일을 한 번에 하는 셸 스크립트. 다 받지 못하면 COMMIT을 보내지 않는다."""
     begin = "BEGIN; SET LOCAL session_replication_role = replica; SET LOCAL lock_timeout = '30s';\n"
@@ -62,10 +73,17 @@ def copy_script(host, tables):
     dump = rds_command(
         host, "pg_dump", "--data-only", "--no-owner", *(f"--table=public.{t}" for t in tables)
     )
-    sequences = rds_command(host, "psql", "-X", "-At", "-c", SEQUENCES)
+    # 번호표(setval)는 되돌릴 수 없으므로 여기서는 빼고, 표가 확정된 뒤에 맞춘다.
     return (
-        f"{{ printf %s {shlex.quote(begin)} && {dump} </dev/null && {sequences} </dev/null"
+        f"{{ printf %s {shlex.quote(begin)} && {dump} </dev/null | sed '/^SELECT pg_catalog.setval(/d'"
         f" && echo 'COMMIT;'; }} | {LOCAL} >/dev/null"
+    )
+
+
+def sequence_script(host):
+    """AWS의 번호표 값을 서버 DB에 그대로 맞추는 셸 스크립트."""
+    return (
+        f"{rds_command(host, 'psql', '-X', '-At', '-c', SEQUENCES)} </dev/null | {LOCAL} >/dev/null"
     )
 
 
@@ -78,8 +96,11 @@ def checksum_sql(tables):
     )
 
 
-def remote(script, password, sql=""):
-    """mate-service에서 셸 스크립트를 실행하고 출력을 돌려준다. 표준 입력 첫 줄이 비밀번호다."""
+def remote(step, script, password, sql=""):
+    """mate-service에서 셸 스크립트를 실행하고 출력을 돌려준다. 표준 입력 첫 줄이 비밀번호다.
+
+    step은 어느 단계에서 실패했는지 알려 줄 때 쓴다.
+    """
     result = subprocess.run(
         [
             "ssh",
@@ -96,7 +117,8 @@ def remote(script, password, sql=""):
     )
     if result.returncode:
         raise RuntimeError(
-            "서버 작업 실패. 서버 DB는 바뀌지 않았습니다. 비밀값 보호를 위해 상세 출력은 생략했습니다."
+            f"'{step}' 단계에서 실패했습니다. 원인을 고친 뒤 처음부터 다시 실행하면 됩니다."
+            " 비밀값 보호를 위해 상세 출력은 생략했습니다."
         )
     return [line for line in result.stdout.splitlines() if line and line != "SET"]
 
@@ -129,24 +151,29 @@ def main():
         "/mate/prod/backend/spring.datasource.password",
         "--with-decryption",
     )["Parameter"]["Value"]
-    tables = remote(rds_command(host, "psql", "-X", "-At", "-c", HIDDEN_TABLES), password)
+    names = remote("표 목록", rds_command(host, "psql", "-X", "-At", "-c", HIDDEN_TABLES), password)
+    tables = checked_tables(names)
     print(f"옮길 표 {len(tables)}개", flush=True)
-    remote(copy_script(host, tables), password)
-    source = remote(rds_command(host, "psql", "-X", "-q", "-At"), password, checksum_sql(tables))
-    copied = remote(LOCAL, password, checksum_sql(tables))
-    changed = [a.split("|")[0] for a, b in zip(source, copied) if a != b]
-    if len(source) != len(copied):
-        raise RuntimeError("두 DB의 표 수가 다릅니다.")
+    remote("표 복사(표 내용은 그대로입니다)", copy_script(host, tables), password)
+    remote("번호표 맞추기(표는 이미 옮겼습니다)", sequence_script(host), password)
     verifier = bootstrap.scram_verifier(password)
     remote(
+        "앱 계정 비밀번호 맞추기(표는 이미 옮겼습니다)",
         LOCAL,
         password,
         "SET standard_conforming_strings = on; SET log_min_duration_statement = -1;\n"
         f"ALTER ROLE mate_prod_app PASSWORD '{verifier}';\n",
     )
-    print(f"PASS: 표 {len(tables)}개와 번호표를 옮기고 앱 계정 비밀번호를 맞췄습니다.")
+    check = checksum_sql(tables)
+    source = remote("비교", rds_command(host, "psql", "-X", "-q", "-At"), password, check)
+    copied = remote("비교", LOCAL, password, check)
+    changed = sorted({line.split("|")[0] for line in set(source) ^ set(copied)})
     if changed:
-        print(f"복사하는 사이에 AWS에서 바뀐 표(전환 때 다시 맞춥니다): {', '.join(changed)}")
+        raise RuntimeError(
+            f"옮기기는 끝났지만 AWS와 내용이 다른 표가 있습니다: {', '.join(changed)}\n"
+            "앱이 켜져 있으면 그 사이 바뀌었을 수 있습니다. 전환할 때 앱을 멈추고 다시 실행해 PASS를 확인하세요."
+        )
+    print(f"PASS: 표 {len(tables)}개가 AWS와 모두 같고, 번호표와 앱 계정 비밀번호를 맞췄습니다.")
 
 
 if __name__ == "__main__":

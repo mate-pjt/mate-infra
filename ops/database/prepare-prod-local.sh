@@ -21,7 +21,11 @@ openssl verify -CAfile ca.crt server.crt >/dev/null
 rm -f ca.key ca.srl server.csr ext
 cp "$here/prod-local-pg_hba.conf" pg_hba.conf
 # 백업은 암호화해서 저장한다. 이 암호를 잃으면 백업을 풀 수 없으므로 서버 밖에도 보관해야 한다.
-sed "s/@CIPHER@/$(openssl rand -hex 32)/" "$here/prod-local-pgbackrest.conf" > pgbackrest.conf
+# 다른 프로세스가 볼 수 있는 명령 인자에 암호를 넣지 않도록 셸 안에서만 바꾼다.
+cipher=$(openssl rand -hex 32)
+while IFS= read -r line; do printf '%s\n' "${line/@CIPHER@/$cipher}"; done \
+  < "$here/prod-local-pgbackrest.conf" > pgbackrest.conf
+unset cipher
 # 디렉터리는 root만 들어갈 수 있고, 파일은 컨테이너의 postgres(GID 999)가 읽는다.
 chown root:999 password server.key server.crt pg_hba.conf pgbackrest.conf
 chmod 640 password server.key pgbackrest.conf

@@ -5,6 +5,7 @@
 1. 백업 암호를 SSM(BACKUP_PARAMETER)에 보관한다. 서버가 고장 나도 이 암호로 백업을 풀 수 있다.
 2. 백업 계정의 접근 키를 만들어 서버의 pgbackrest.conf에만 넣는다. 화면에는 출력하지 않는다.
 3. 서버에서 S3에 변경 기록이 실제로 저장되는지 확인한다. 실패하면 설정과 키를 원래대로 되돌린다.
+4. S3에 첫 전체 백업을 만든다. 이것이 있어야 S3만으로 복구할 수 있다. 회선에 따라 몇 시간 걸릴 수 있다.
 """
 
 import argparse
@@ -45,14 +46,14 @@ repo2-block=y
 """
 
 
-def remote(script, text=""):
+def remote(script, text="", timeout=600):
     """mate-service에서 root로 실행한다. 비밀값은 표준 입력으로만 넘긴다."""
     result = subprocess.run(
         ["ssh", HOST, "sudo bash -c " + shlex.quote(f"set -euo pipefail; {script}")],
         input=text,
         capture_output=True,
         text=True,
-        timeout=600,
+        timeout=timeout,
     )
     if result.returncode:
         raise RuntimeError("서버 작업 실패. 비밀값 보호를 위해 상세 출력은 생략했습니다.")
@@ -81,6 +82,8 @@ def main():
     conf = remote(f"cat {CONF}")
     if "repo2-" in conf:
         raise RuntimeError("이미 S3 백업이 연결돼 있습니다.")
+    if conf.count("\n[mate]\n") != 1:
+        raise RuntimeError("백업 설정 파일이 예상한 모양이 아닙니다.")
     cipher = next(
         line.partition("=")[2]
         for line in conf.splitlines()
@@ -104,18 +107,29 @@ def main():
     added = repo_settings(bucket, key["AccessKeyId"], key["SecretAccessKey"], cipher)
     # 컨테이너가 같은 파일을 보고 있으므로 파일을 바꿔 끼우지 않고 내용만 다시 쓴다.
     try:
-        remote(f"cat > {CONF}", conf.replace("[mate]\n", added + "[mate]\n"))
+        remote(f"cat > {CONF}", conf.replace("\n[mate]\n", f"\n{added}[mate]\n"))
         remote(f"{PGBACKREST} stanza-create >/dev/null; {PGBACKREST} check >/dev/null")
     except Exception:
-        remote(f"cat > {CONF}", conf)
-        subprocess.run(
-            ["aws", "--profile", args.profile, "iam", "delete-access-key", "--user-name", user]
-            + ["--access-key-id", key["AccessKeyId"]],
-            check=True,
-            timeout=45,
-        )
-        raise RuntimeError("S3 연결 확인에 실패해 설정과 접근 키를 되돌렸습니다.") from None
-    print("PASS: S3에 변경 기록이 저장되는 것을 확인했습니다. 백업 암호는 SSM에도 보관했습니다.")
+        # 키 삭제를 먼저 한다. 설정 되돌리기가 실패해도 쓸 수 있는 키가 남지 않는다.
+        command = ["aws", "--profile", args.profile, "iam", "delete-access-key"]
+        command += ["--user-name", user, "--access-key-id", key["AccessKeyId"]]
+        deleted = subprocess.run(command, capture_output=True, timeout=45).returncode == 0
+        try:
+            remote(f"cat > {CONF}", conf)
+            restored = True
+        except Exception:
+            restored = False
+        raise RuntimeError(
+            "S3 연결 확인에 실패했습니다."
+            f" 접근 키 삭제: {'완료' if deleted else f'실패(계정 {user}의 키를 직접 지우세요)'},"
+            f" 서버 설정 되돌리기: {'완료' if restored else f'실패({CONF}의 repo2 줄을 지우세요)'}"
+        ) from None
+    print("S3 연결 완료. 첫 전체 백업을 만듭니다. 창을 닫지 마세요.", flush=True)
+    remote(f"{PGBACKREST} --repo=2 --type=full backup >/dev/null", timeout=6 * 3600)
+    info = json.loads(remote(f"{PGBACKREST} --repo=2 --output=json info"))
+    if not any(backup["type"] == "full" and not backup["error"] for backup in info[0]["backup"]):
+        raise RuntimeError("S3에 전체 백업이 보이지 않습니다. 운영으로 전환하지 마세요.")
+    print("PASS: S3에 전체 백업과 변경 기록이 있습니다. 백업 암호는 SSM에도 보관했습니다.")
 
 
 if __name__ == "__main__":

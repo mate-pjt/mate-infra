@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily Mate production database backup
+
+[Timer]
+OnCalendar=*-*-* 03:40:00 Asia/Seoul
+Persistent=true
+
+[Install]
+WantedBy=timers.target

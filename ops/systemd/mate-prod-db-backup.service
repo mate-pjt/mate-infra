@@ -1,0 +1,11 @@
+[Unit]
+Description=Mate production database backup
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/mate/ops/database/backup-prod-local.sh
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=6h

@@ -3,8 +3,10 @@
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pulumi
+import pytest
 
 from mate_infra.components.database_backup import DatabaseBackup
 from mate_infra.context import DeploymentContext
@@ -44,11 +46,68 @@ def test_backup_bucket_is_private_and_keeps_deleted_versions(pulumi_mocks):
 
 
 def test_copy_script_commits_only_after_a_complete_dump():
-    """받다가 끊기면 COMMIT까지 가지 않아 서버 DB가 그대로 남아야 한다."""
-    script = load("copy-prod-secrets").copy_script("db.example", ["accounts"])
+    """받다가 끊기면 COMMIT까지 가지 않고, 되돌릴 수 없는 번호표 변경은 그 안에 넣지 않는다."""
+    module = load("copy-prod-secrets")
+    script = module.copy_script("db.example", ["accounts"])
     assert script.index("BEGIN;") < script.index("pg_dump") < script.index("COMMIT;")
-    assert script.count(" && ") >= 3
     assert "PGPASSWORD=" not in script
+    assert "pg_sequences" not in script
+    assert "pg_sequences" in module.sequence_script("db.example")
+
+
+@pytest.mark.parametrize("names", [[], ["accounts; DROP TABLE accounts"], ['a"b']])
+def test_copy_refuses_empty_or_unexpected_table_names(names):
+    """목록이 비면 전체 DB를 받게 되고, 이상한 이름은 관리자 SQL이 될 수 있다."""
+    with pytest.raises(RuntimeError):
+        load("copy-prod-secrets").checked_tables(names)
+
+
+def connect_with_failures(monkeypatch, failing):
+    """failing에 든 글자가 있는 서버 명령만 실패시키며 S3 연결을 실행하고, 호출 순서를 돌려준다."""
+    module = load("connect-prod-backup")
+    calls = []
+
+    def aws(profile, *command):
+        calls.append(command[1])
+        return {
+            "get-caller-identity": {"Account": "777171525176"},
+            "list-buckets": {"Buckets": [{"Name": "mate-prod-database-backup-bucket-1"}]},
+            "list-users": {"Users": [{"UserName": "mate-prod-database-backup-user-1"}]},
+            "create-access-key": {"AccessKey": {"AccessKeyId": "id", "SecretAccessKey": "secret"}},
+        }[command[1]]
+
+    def remote(script, text="", timeout=600):
+        calls.append(script)
+        if any(word in script for word in failing):
+            raise RuntimeError("서버 실패")
+        if "info" in script:
+            return json.dumps([{"backup": [{"type": "full", "error": False}]}])
+        return "[global]\nrepo1-cipher-pass=x\n\n[mate]\n" if script.startswith("cat /") else ""
+
+    def run(command, **kwargs):
+        calls.append(command[4])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(module.readonly.bootstrap, "aws", aws)
+    monkeypatch.setattr(module.readonly, "_put_parameter_file", lambda *a: None)
+    monkeypatch.setattr(module, "remote", remote)
+    monkeypatch.setattr(module.subprocess, "run", run)
+    monkeypatch.setattr("sys.argv", ["connect", "--apply"])
+    return module, calls
+
+
+def test_s3_connection_ends_with_a_full_backup_in_s3(monkeypatch):
+    module, calls = connect_with_failures(monkeypatch, [])
+    module.main()
+    assert any("--repo=2 --type=full backup" in call for call in calls)
+    assert "delete-access-key" not in calls
+
+
+def test_s3_failure_deletes_key_even_when_config_cannot_be_restored(monkeypatch):
+    module, calls = connect_with_failures(monkeypatch, ["cat >"])
+    with pytest.raises(RuntimeError, match="접근 키 삭제: 완료.*되돌리기: 실패"):
+        module.main()
+    assert "delete-access-key" in calls
 
 
 def test_s3_settings_encrypt_backups():

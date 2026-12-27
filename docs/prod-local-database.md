@@ -26,25 +26,35 @@ sudo docker compose -p mate-prod-db -f ops/compose/prod-database.yaml up -d
 docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate stanza-create
 ```
 
-계정은 `ops/database/prod-roles.sql`로 만든다.
-
-## 백업
-
-pgBackRest가 전체 백업과 5분 이내의 변경 기록을 암호화해 저장한다.
+계정을 만들고, 같은 Flyway 버전인 테스트 DB에서 표 구조(표·번호표·색인·트리거)만 가져온다. 표 사이 연결(외래키)은 자료를 다 옮긴 뒤에 걸어 빠진 자료가 없는지 함께 확인한다.
 
 ```bash
-docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate --type=full backup
-docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate check
-docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate info
+docker exec -i mate-prod-postgres psql -X -U mate_admin -d mate_prod < ops/database/prod-roles.sql
+docker exec -i mate-prod-postgres psql -X -U mate_admin -d mate_prod < ops/database/prod-local-roles.sql
+docker exec mate-test-postgres pg_dump -U mate_test_admin -d mate_test -n public --schema-only --no-owner --no-acl > schema.sql
 ```
 
-- 처음에는 같은 서버의 `mate_prod_postgres_backup` 볼륨에만 저장한다. **서버 디스크가 고장 나면 함께 사라지므로, S3를 연결하기 전에는 운영으로 전환하지 않는다.**
-- S3 버킷과 계정은 Pulumi `prod`의 `DatabaseBackup`이 만든다. 그다음 사용자 Mac에서 `python3 ops/database/connect-prod-backup.py --apply`를 한 번 실행하면 연결하고 확인까지 한다.
-- 백업 암호는 서버의 `/etc/mate/prod/postgres/pgbackrest.conf`와 SSM `/mate/prod/database-backup/cipher`에 있다. 둘 다 잃으면 백업을 풀 수 없다.
-- 백업 계정은 지운 파일의 이전 버전을 없앨 수 없다. 잘못 지워도 14일 안에는 되살린다.
+`schema.sql`은 `SET ROLE mate_prod_app` 뒤에 실행해 앱 계정이 표를 소유하게 한다. 그다음 읽기 전용 계정에 AWS와 같은 표의 `SELECT`만 준다.
 
 ## 자료 옮기기
 
 - 읽기 전용 계정이 읽는 표는 mate-dev에서 달라진 묶음만 비교해 옮긴다.
 - 로그인 정보가 든 표와 번호표는 사용자 Mac에서 `python3 ops/database/copy-prod-secrets.py --apply`로 옮긴다. 앱 계정 비밀번호도 같은 값으로 맞춘다.
-- 전환할 때는 앱을 멈춘 뒤 두 가지를 한 번 더 실행해 마지막 변경까지 맞춘다.
+- 전환할 때는 앱을 멈춘 뒤 두 가지를 한 번 더 실행하고, `PASS`가 나온 것을 확인한다.
+
+## 백업
+
+pgBackRest가 5분 이내의 변경 기록을 계속 저장하고, 매일 03:40에 백업한다. 일요일은 전체, 나머지 날은 바뀐 부분만 저장한다. 어느 날이든 원하는 시각으로 복구할 수 있다.
+
+```bash
+sudo install -D -m 755 ops/database/backup-prod-local.sh /opt/mate/ops/database/backup-prod-local.sh
+sudo install -m 644 ops/systemd/mate-prod-db-backup.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now mate-prod-db-backup.timer
+sudo systemctl start mate-prod-db-backup.service   # 첫 백업
+docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate info
+```
+
+- 처음에는 같은 서버의 `mate_prod_postgres_backup` 볼륨에만 저장한다. 서버 디스크가 고장 나면 함께 사라진다.
+- S3 버킷과 계정은 Pulumi `prod`의 `DatabaseBackup`이 만든다. 그다음 사용자 Mac에서 `python3 ops/database/connect-prod-backup.py --apply`를 한 번 실행하면 S3를 연결하고 첫 전체 백업까지 만든다. **여기서 `PASS`가 나오기 전에는 운영으로 전환하지 않는다.**
+- 백업 암호는 서버의 `/etc/mate/prod/postgres/pgbackrest.conf`와 SSM `/mate/prod/database-backup/cipher`에 있다. 둘 다 잃으면 백업을 풀 수 없다.
+- 백업 계정은 지운 파일의 이전 버전을 없앨 수 없다. 잘못 지워도 14일 안에는 되살린다.
