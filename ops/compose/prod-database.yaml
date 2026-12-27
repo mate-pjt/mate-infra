@@ -1,0 +1,76 @@
+# 운영 DB(mate-service). 외부에는 열지 않고 같은 서버의 운영 백엔드(host network)만 접속한다.
+# 먼저 `ops/database/prepare-prod-local.sh`로 암호·인증서·백업 설정을 만들고 `ops/postgres/Dockerfile` 이미지를 옮긴다.
+services:
+  postgres:
+    image: mate-prod-postgres:16.15-pgbackrest2.60.2
+    pull_policy: never
+    container_name: mate-prod-postgres
+    ports:
+      - "127.0.0.1:25432:5432"
+    environment:
+      POSTGRES_DB: mate_prod
+      POSTGRES_USER: mate_admin
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --locale=en_US.UTF-8 --data-checksums
+    volumes:
+      - mate_prod_postgres:/var/lib/postgresql/data
+      - mate_prod_postgres_backup:/var/lib/pgbackrest
+      - {type: bind, source: /etc/mate/prod/postgres/password, target: /run/secrets/postgres-password, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /etc/mate/prod/postgres/server.crt, target: /run/secrets/server.crt, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /etc/mate/prod/postgres/server.key, target: /run/secrets/server.key, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /etc/mate/prod/postgres/pg_hba.conf, target: /etc/postgresql/pg_hba.conf, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: /etc/mate/prod/postgres/pgbackrest.conf, target: /etc/pgbackrest/pgbackrest.conf, read_only: true, bind: {create_host_path: false}}
+    shm_size: 512m
+    mem_limit: 3g
+    cpus: "3"
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 2m
+    command:
+      - postgres
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/run/secrets/server.crt
+      - -c
+      - ssl_key_file=/run/secrets/server.key
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - max_connections=60
+      - -c
+      - shared_buffers=768MB
+      - -c
+      - effective_cache_size=2GB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_wal_size=2GB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - log_min_duration_statement=3000
+      # 바뀐 내용을 늦어도 5분마다 백업 저장소로 보낸다.
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=300
+      - -c
+      - archive_command=pgbackrest --stanza=mate archive-push %p
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U mate_admin -d mate_prod"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    logging:
+      driver: local
+      options: {max-size: 10m, max-file: "5"}
+volumes:
+  mate_prod_postgres:
+    name: mate_prod_postgres
+  mate_prod_postgres_backup:
+    name: mate_prod_postgres_backup

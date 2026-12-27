@@ -33,6 +33,38 @@ def test_vm_exposes_database_on_loopback_and_vpn_only():
     )
 
 
+def test_prod_database_is_loopback_only_encrypted_and_archived():
+    """운영 DB는 서버 안에서만 열리고, 암호화 연결만 받고, 변경 기록을 백업으로 보낸다."""
+    document = compose("prod-database")
+    database = document["services"]["postgres"]
+    assert database["ports"] == ["127.0.0.1:25432:5432"]
+    assert "POSTGRES_PASSWORD" not in database["environment"]
+    assert database["environment"]["POSTGRES_DB"] == "mate_prod"
+    assert set(document["volumes"]) == {"mate_prod_postgres", "mate_prod_postgres_backup"}
+    settings = dict(value.split("=", 1) for value in database["command"][2::2])
+    assert settings["ssl"] == "on"
+    assert settings["archive_mode"] == "on"
+    assert settings["archive_command"] == "pgbackrest --stanza=mate archive-push %p"
+    assert int(settings["archive_timeout"]) <= 300
+    # 서버에 없는 이미지를 다른 곳에서 받아 오지 않고, 이미지의 바탕은 테스트 DB와 같은 PostgreSQL로 고정한다.
+    assert database["pull_policy"] == "never"
+    base = compose("test-database")["services"]["postgres"]["image"]
+    assert f"FROM {base}\n" in (ROOT / "ops/postgres/Dockerfile").read_text()
+
+
+def test_prod_database_accepts_only_encrypted_app_and_readonly_logins():
+    """TCP 접속은 암호화한 앱·읽기 전용 계정만 받고, 관리자는 컨테이너 안에서만 들어간다."""
+    text = (ROOT / "ops/database/prod-local-pg_hba.conf").read_text()
+    rules = [line.split() for line in text.splitlines() if line and not line.startswith("#")]
+    assert rules == [
+        ["local", "all", "mate_admin", "trust"],
+        ["hostssl", "mate_prod", "mate_prod_app,mate_prod_readonly", "all", "scram-sha-256"],
+    ]
+    backup = (ROOT / "ops/database/prod-local-pgbackrest.conf").read_text()
+    assert "repo1-cipher-type=aes-256-cbc" in backup
+    assert "repo1-cipher-pass=@CIPHER@" in backup
+
+
 def test_infrastructure_images_are_pinned_and_tunnel_token_is_file():
     for filename in ("proxy", "test-database", "test-mailpit"):
         for service in compose(filename)["services"].values():
