@@ -66,9 +66,27 @@ def checked_tables(names):
     return names
 
 
+# 항상 켜지는(ENABLE ALWAYS) 트리거는 session_replication_role로 꺼지지 않는다. 복사하는 동안만 끄고 같은 상태로 되돌린다.
+TRIGGERS_OFF = """CREATE TEMP TABLE always_triggers ON COMMIT DROP AS
+  SELECT tgrelid::regclass AS owner, tgname FROM pg_trigger WHERE tgenabled = 'A' AND NOT tgisinternal;
+DO $$ DECLARE t record; BEGIN
+  FOR t IN SELECT * FROM pg_temp.always_triggers LOOP
+    EXECUTE format('ALTER TABLE %s DISABLE TRIGGER %I', t.owner, t.tgname);
+  END LOOP;
+END $$;
+"""
+TRIGGERS_ON = """DO $$ DECLARE t record; BEGIN
+  FOR t IN SELECT * FROM pg_temp.always_triggers LOOP
+    EXECUTE format('ALTER TABLE %s ENABLE ALWAYS TRIGGER %I', t.owner, t.tgname);
+  END LOOP;
+END $$;
+"""
+
+
 def copy_script(host, tables):
     """표를 비우고 다시 채우는 일을 한 번에 하는 셸 스크립트. 다 받지 못하면 COMMIT을 보내지 않는다."""
     begin = "BEGIN; SET LOCAL session_replication_role = replica; SET LOCAL lock_timeout = '30s';\n"
+    begin += TRIGGERS_OFF
     begin += "".join(f"DELETE FROM public.{table};\n" for table in tables)
     dump = rds_command(
         host, "pg_dump", "--data-only", "--no-owner", *(f"--table=public.{t}" for t in tables)
@@ -76,7 +94,7 @@ def copy_script(host, tables):
     # 번호표(setval)는 되돌릴 수 없으므로 여기서는 빼고, 표가 확정된 뒤에 맞춘다.
     return (
         f"{{ printf %s {shlex.quote(begin)} && {dump} </dev/null | sed '/^SELECT pg_catalog.setval(/d'"
-        f" && echo 'COMMIT;'; }} | {LOCAL} >/dev/null"
+        f" && printf %s {shlex.quote(TRIGGERS_ON + 'COMMIT;')}; }} | {LOCAL} >/dev/null"
     )
 
 
