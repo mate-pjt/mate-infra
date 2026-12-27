@@ -129,6 +129,22 @@ def test_failed_first_backup_can_be_retried_without_reconnecting(monkeypatch):
     assert "delete-access-key id" not in calls
 
 
+def test_rollback_leaves_a_config_another_run_connected(monkeypatch):
+    """다른 실행이 먼저 연결해 되돌리기를 건너뛰면, 그 설정을 지우라고 안내하지 않는다."""
+    module, calls = connect_with_failures(monkeypatch, [])
+    changed = SimpleNamespace(returncode=42, stdout="", stderr="")
+    original = module.run_remote
+    monkeypatch.setattr(
+        module,
+        "run_remote",
+        lambda script, *a, **k: changed if "sha256sum" in script else original(script, *a, **k),
+    )
+    with pytest.raises(RuntimeError, match="되돌리기: 하지 않음") as error:
+        module.main()
+    assert "repo2 줄을 지우세요" not in str(error.value)
+    assert "delete-access-key id" in calls
+
+
 def test_config_is_restored_even_when_key_deletion_times_out(monkeypatch):
     module, calls = connect_with_failures(monkeypatch, ["stanza-create"])
 
@@ -219,6 +235,11 @@ def test_partial_transfer_keeps_the_existing_config(monkeypatch, tmp_path):
     conf.write_text("original")
     scripts = []
     monkeypatch.setattr(module, "remote", lambda script, text="": scripts.append(script))
+    monkeypatch.setattr(
+        module,
+        "run_remote",
+        lambda script, text="": scripts.append(script) or SimpleNamespace(returncode=0),
+    )
     module.write_conf("complete new text", "original")
     module.read_conf()
     write, read = (
@@ -241,7 +262,7 @@ def test_partial_transfer_keeps_the_existing_config(monkeypatch, tmp_path):
     assert files() == [conf.name]
     # 다른 실행이 먼저 연결했으면 그 설정을 덮지 않는다.
     conf.write_text("other run")
-    assert run(b"complete new text") != 0 and conf.read_text() == "other run"
+    assert run(b"complete new text") == 42 and conf.read_text() == "other run"
     # 덮어쓰는 도중 서버가 꺼진 상태: 설정은 반쯤 쓰였고 원본 사본만 남아 있다.
     conf.write_text("half")
     previous.write_text("original")

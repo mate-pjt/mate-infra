@@ -88,6 +88,10 @@ def only(names, what):
 RESTORE = f"if [ -f {PREVIOUS} ]; then cat {PREVIOUS} > {CONF}; sync {CONF}; rm {PREVIOUS}; fi;"
 
 
+class ConfChanged(RuntimeError):
+    """다른 실행이 그사이 서버 설정을 바꿔 쓰지 않았다."""
+
+
 def write_conf(text, *expected):
     """백업 설정을 바꾼다. 전송이 끊겨도 원래 설정이 남도록, 다 받은 것을 확인한 뒤에만 옮겨 쓴다.
 
@@ -98,15 +102,19 @@ def write_conf(text, *expected):
     """
     allowed = "|".join(hashlib.sha256(item.encode()).hexdigest() for item in expected)
     digest = hashlib.sha256(text.encode()).hexdigest()
-    remote(
+    result = run_remote(
         f"{LOCKED} umask 077; new=$(mktemp /etc/mate/prod/postgres/.pgbackrest.XXXXXX); trap 'rm -f \"$new\"' EXIT;"
         f' cat > "$new"; echo "{digest}  $new" | sha256sum -c --status;'
         f' old=$(mktemp /etc/mate/prod/postgres/.pgbackrest.XXXXXX); trap \'rm -f "$new" "$old"\' EXIT;'
-        f' {RESTORE} sha256sum {CONF} | grep -qE "^({allowed}) ";'
+        f' {RESTORE} sha256sum {CONF} | grep -qE "^({allowed}) " || exit 42;'
         f' cat {CONF} > "$old"; sync "$old"; mv "$old" {PREVIOUS};'
         f' cat "$new" > {CONF}; sync {CONF}; rm {PREVIOUS}',
         text,
     )
+    if result.returncode == 42:
+        raise ConfChanged("다른 실행이 서버 설정을 먼저 바꿨습니다.")
+    if result.returncode:
+        raise RuntimeError("서버 설정 쓰기 실패. 비밀값 보호를 위해 상세 출력은 생략했습니다.")
 
 
 def read_conf():
@@ -171,11 +179,17 @@ def connect(profile, conf, cipher):
         check_repository(attempts=12)
     except Exception:
         deleted = attempt(lambda: delete_key(profile, user, key["AccessKeyId"]))
-        restored = attempt(lambda: write_conf(conf, updated, conf))
+        try:
+            write_conf(conf, updated, conf)
+            restored = "완료"
+        except ConfChanged:
+            restored = "하지 않음(다른 실행이 먼저 연결했습니다. 설정은 그대로 두세요)"
+        except Exception:
+            restored = f"실패({CONF}의 repo2 줄을 지우세요)"
         raise RuntimeError(
             "S3 연결 확인에 실패했습니다."
             f" 접근 키 삭제: {'완료' if deleted else f'실패(계정 {user}의 키를 직접 지우세요)'},"
-            f" 서버 설정 되돌리기: {'완료' if restored else f'실패({CONF}의 repo2 줄을 지우세요)'}"
+            f" 서버 설정 되돌리기: {restored}"
         ) from None
 
 
