@@ -1,0 +1,75 @@
+"""서버 운영 DB를 준비하고 옮기는 스크립트의 안전장치를 확인한다."""
+
+import importlib.util
+import subprocess
+from pathlib import Path
+
+import pytest
+
+DATABASE = Path(__file__).resolve().parents[1] / "ops/database"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), DATABASE / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_copy_script_commits_only_after_a_complete_dump():
+    """받다가 끊기면 COMMIT까지 가지 않고, 되돌릴 수 없는 번호표 변경은 그 안에 넣지 않는다."""
+    module = load("copy-prod-secrets")
+    script = module.copy_script("db.example", ["accounts"])
+    assert script.index("BEGIN;") < script.index("pg_dump") < script.index("COMMIT;")
+    assert "PGPASSWORD=" not in script
+    assert "pg_sequences" not in script
+    assert "pg_sequences" in module.sequence_script("db.example")
+
+
+@pytest.mark.parametrize("names", [[], ["accounts; DROP TABLE accounts"], ['a"b']])
+def test_copy_refuses_empty_or_unexpected_table_names(names):
+    """목록이 비면 전체 DB를 받게 되고, 이상한 이름은 관리자 SQL이 될 수 있다."""
+    with pytest.raises(RuntimeError):
+        load("copy-prod-secrets").checked_tables(names)
+
+
+def test_daily_backup_fails_when_no_repository_is_configured(tmp_path):
+    """설정을 못 읽었는데 성공으로 끝나면 백업이 없는 것을 아무도 모른다."""
+    script = (DATABASE / "backup-prod-local.sh").read_text()
+    conf = tmp_path / "empty.conf"
+    conf.write_text("[global]\n")
+    for path in (conf, tmp_path / "missing.conf"):
+        changed = script.replace("/etc/mate/prod/postgres/pgbackrest.conf", str(path))
+        assert subprocess.run(["bash", "-c", changed], capture_output=True).returncode == 1
+
+
+def test_readonly_grants_follow_the_given_tables():
+    sql = load("share-prod-local-readonly").grant_sql("verifier", ["accounts"])
+    assert sql.index("REVOKE ALL") < sql.index("GRANT SELECT ON public.accounts")
+    assert sql.count("GRANT ") == 1
+
+
+def test_schema_comparison_reparses_text_but_keeps_real_differences():
+    """표기만 다른 식은 같다고 보고, 연산 순서가 다른 식이나 한쪽에만 있는 함수는 다르다고 본다."""
+    module = load("compare-prod-schema")
+    aws = {("check", "a.same"): "CHECK ((x))", ("check", "a.order"): "CHECK ((a OR b) AND c)"}
+    local = {
+        ("check", "a.same"): "CHECK (x)",
+        ("check", "a.order"): "CHECK (a OR (b AND c))",
+        ("fun", "extra()"): "CREATE FUNCTION",
+    }
+
+    def reparse(items):
+        assert ("check", "a.same") in dict(items)
+        return {("check", "a.same"): "CHECK (x)", ("check", "a.order"): "CHECK ((a OR b) AND c)"}
+
+    assert module.differences(aws, local, reparse) == [("check", "a.order"), ("fun", "extra()")]
+
+
+def test_schema_comparison_stops_when_nothing_was_read(monkeypatch):
+    """조회가 끊겨 양쪽이 비면 같다고 하지 않고 멈춘다."""
+    module = load("compare-prod-schema")
+    empty = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+    monkeypatch.setattr(module.subprocess, "run", lambda *a, **k: empty)
+    with pytest.raises(SystemExit, match="비교하지 않았습니다"):
+        module.query("command", "sql")

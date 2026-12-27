@@ -41,12 +41,10 @@ $new $restore -L /tmp/tables.list /tmp/schema.dump   # 자료를 옮기기 전
 $new $restore -L /tmp/fk.list /tmp/schema.dump       # 자료를 모두 옮긴 뒤
 ```
 
-테스트 DB에만 따로 만든 함수·트리거가 섞이지 않았는지, 외래키까지 건 뒤 AWS와 비교한다. 결과가 한 줄이라도 다르면 전환하지 않는다.
+테스트 DB에만 있는 함수·트리거가 섞였을 수 있으므로, **자료를 넣기 전에** AWS와 비교해 `PASS`를 확인한다. 외래키까지 건 뒤에는 `--before-data` 없이 한 번 더 한다.
 
 ```bash
-python3 ops/database/prod-sql.py "$(cat ops/database/schema-fingerprint.sql)" | grep -oE '(col|idx|con|trg|fun|rel|ext)\|.*' | sed 's/ *$//' > aws.txt
-ssh mate-service docker exec -i mate-prod-postgres psql -X -At -U mate_admin -d mate_prod < ops/database/schema-fingerprint.sql > new.txt
-diff aws.txt new.txt
+python3 ops/database/compare-prod-schema.py --before-data
 ```
 
 읽기 전용 계정은 mate-dev에서 `python3 ops/database/share-prod-local-readonly.py`를 실행해 AWS와 같은 비밀번호와 표 권한을 준다.
@@ -70,6 +68,5 @@ docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate info
 ```
 
 - 처음에는 같은 서버의 `mate_prod_postgres_backup` 볼륨에만 저장한다. 서버 디스크가 고장 나면 함께 사라진다.
-- S3 버킷과 계정은 Pulumi `prod`의 `DatabaseBackup`이 만든다. 그다음 사용자 Mac에서 `python3 ops/database/connect-prod-backup.py --apply`를 한 번 실행하면 S3를 연결하고 첫 전체 백업까지 만든다. **여기서 `PASS`가 나오기 전에는 운영으로 전환하지 않는다.**
-- 백업 암호는 서버의 `/etc/mate/prod/postgres/pgbackrest.conf`와 SSM `/mate/prod/database-backup/cipher`에 있다. 둘 다 잃으면 백업을 풀 수 없다.
-- 백업 계정은 지운 파일의 이전 버전을 없앨 수 없다. 잘못 지워도 14일 안에는 되살린다.
+- S3 보관은 별도 PR(TASK-20261227-prod-db-s3-backup)에서 연결한다. **S3에 전체 백업이 생기기 전에는 운영으로 전환하지 않는다.**
+- 백업 암호는 서버의 `/etc/mate/prod/postgres/pgbackrest.conf`에 있다. 잃으면 백업을 풀 수 없다.

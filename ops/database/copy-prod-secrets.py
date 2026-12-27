@@ -162,6 +162,7 @@ def main():
         LOCAL,
         password,
         "SET standard_conforming_strings = on; SET log_min_duration_statement = -1;\n"
+        "SET log_min_error_statement = panic;\n"
         f"ALTER ROLE mate_prod_app PASSWORD '{verifier}';\n",
     )
     check = checksum_sql(tables)
