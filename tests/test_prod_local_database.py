@@ -44,9 +44,33 @@ def test_daily_backup_fails_when_no_repository_is_configured(tmp_path):
 
 
 def test_readonly_grants_follow_the_given_tables():
-    sql = load("share-prod-local-readonly").grant_sql("verifier", ["accounts"])
+    sql = load("share-prod-local-readonly").grant_sql("verifier", ["accounts"], "CHECK;")
+    assert sql.index("GRANT SELECT") < sql.index("CHECK;") < sql.index("COMMIT;")
     assert sql.index("REVOKE ALL") < sql.index("GRANT SELECT ON public.accounts")
     assert sql.count("GRANT ") == 1
+
+
+def test_readonly_precheck_keeps_every_condition_except_tls():
+    verify = load("readonly-prod").VERIFY_SQL
+    sql = load("share-prod-local-readonly").precheck_sql(verify)
+    assert "IS NOT TRUE" in sql and "pg_stat_ssl" not in sql
+    assert sql.count("has_table_privilege") == verify.count("has_table_privilege")
+
+
+@pytest.mark.parametrize("block_fails", [False, True])
+def test_readonly_login_is_blocked_when_the_check_times_out(monkeypatch, block_fails):
+    module = load("share-prod-local-readonly")
+    calls = []
+
+    def ssh(command, text):
+        calls.append(text)
+        if text == "check" or block_fails:
+            raise subprocess.TimeoutExpired("ssh", 120)
+
+    monkeypatch.setattr(module, "ssh", ssh)
+    with pytest.raises(SystemExit, match="막지 못했습니다" if block_fails else "막았습니다"):
+        module.confirm_login("login", "check")
+    assert calls == ["check", module.BLOCK]
 
 
 def test_schema_comparison_reparses_text_but_keeps_real_differences():
