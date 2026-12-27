@@ -18,7 +18,6 @@ import re
 import shlex
 import subprocess
 import time
-from datetime import datetime
 from pathlib import Path
 
 HOST = "mate-service"
@@ -29,6 +28,7 @@ PREFIX = "mate-prod-database-backup"
 # 여러 Mac에서 동시에 실행해도 서버 설정은 한 번에 하나만 읽고 쓴다.
 LOCKED = "exec 9>/etc/mate/prod/postgres/.connect.lock; flock -w 120 9;"
 # 새 접근 키가 아직 퍼지지 않았을 때 S3가 내는 오류. 이것만 기다렸다 다시 해 본다.
+# pgBackRest는 오류를 표준 출력에 쓰므로(log-level-stderr 기본값 off) 표준 출력을 함께 본다. 화면에는 내지 않는다.
 NOT_YET = re.compile(r"InvalidAccessKeyId|SignatureDoesNotMatch|AccessDenied|\b403\b")
 PGBACKREST = "docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate"
 
@@ -88,19 +88,21 @@ def only(names, what):
 RESTORE = f"if [ -f {PREVIOUS} ]; then cat {PREVIOUS} > {CONF}; sync {CONF}; rm {PREVIOUS}; fi;"
 
 
-def write_conf(text):
+def write_conf(text, *expected):
     """백업 설정을 바꾼다. 전송이 끊겨도 원래 설정이 남도록, 다 받은 것을 확인한 뒤에만 옮겨 쓴다.
 
     컨테이너가 같은 파일을 보고 있으므로 파일을 바꿔 끼우지 않고 내용만 다시 쓴다. 쓰는 도중 서버가 꺼져도
     되살릴 수 있게 원본 사본(PREVIOUS)을 먼저 두고, 다 쓴 뒤 지운다. 사본이 이미 있으면 앞선 쓰기가 끊긴
-    것이므로 사본을 덮지 않고 먼저 되살린다.
+    것이므로 사본을 덮지 않고 먼저 되살린다. 잠금 안에서 지금 설정이 expected(이 실행이 읽은 내용)와 같을
+    때만 쓴다(되돌릴 때는 쓰기 전·후 어느 쪽이든 된다). 다른 실행이 그사이 바꿨으면 덮지 않고 멈춘다.
     """
+    allowed = "|".join(hashlib.sha256(item.encode()).hexdigest() for item in expected)
     digest = hashlib.sha256(text.encode()).hexdigest()
     remote(
         f"{LOCKED} umask 077; new=$(mktemp /etc/mate/prod/postgres/.pgbackrest.XXXXXX); trap 'rm -f \"$new\"' EXIT;"
         f' cat > "$new"; echo "{digest}  $new" | sha256sum -c --status;'
         f' old=$(mktemp /etc/mate/prod/postgres/.pgbackrest.XXXXXX); trap \'rm -f "$new" "$old"\' EXIT;'
-        f" {RESTORE}"
+        f' {RESTORE} sha256sum {CONF} | grep -qE "^({allowed}) ";'
         f' cat {CONF} > "$old"; sync "$old"; mv "$old" {PREVIOUS};'
         f' cat "$new" > {CONF}; sync {CONF}; rm {PREVIOUS}',
         text,
@@ -121,7 +123,7 @@ def backup_running():
 def check_repository(attempts=1):
     """저장소를 준비하고 변경 기록이 실제로 저장되는지 확인한다. 여러 번 해도 된다."""
     for remaining in range(attempts - 1, -1, -1):
-        result = run_remote(f"{PGBACKREST} stanza-create >/dev/null; {PGBACKREST} check >/dev/null")
+        result = run_remote(f"{PGBACKREST} stanza-create && {PGBACKREST} check")
         if not result.returncode:
             return
         if not remaining or not NOT_YET.search(result.stderr + result.stdout):
@@ -136,11 +138,6 @@ def attempt(action):
         return True
     except Exception:
         return False
-
-
-def parse_time(text):
-    """AWS가 주는 시각(예: 2026-12-27T13:00:00+00:00)을 초로 바꾼다."""
-    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
 
 
 def delete_key(profile, user, key_id):
@@ -158,29 +155,23 @@ def connect(profile, conf, cipher):
 
     bucket = only([b["Name"] for b in aws("s3api", "list-buckets")["Buckets"]], "버킷")
     user = only([u["UserName"] for u in aws("iam", "list-users")["Users"]], "계정")
-    # 한 시간이 넘도록 한 번도 쓰이지 않은 키는 앞서 중단된 실행이 남긴 것이라 지운다.
-    # 쓰인 적이 있거나 막 만든 키는 다른 곳에서 쓰거나 실행 중일 수 있어 사람이 확인하게 멈춘다.
+    # 키가 이미 있으면 어디서 쓰는지 알 수 없으므로 지우지 않고 사람이 확인하게 멈춘다.
     keys = aws("iam", "list-access-keys", "--user-name", user)["AccessKeyMetadata"]
-    ids = [key["AccessKeyId"] for key in keys]
-    for key in keys:
-        used = aws("iam", "get-access-key-last-used", "--access-key-id", key["AccessKeyId"])
-        fresh = time.time() - parse_time(key["CreateDate"]) < 3600
-        if fresh or "LastUsedDate" in used["AccessKeyLastUsed"]:
-            raise RuntimeError(
-                f"계정 {user}에 쓰였거나 한 시간 안에 만든 접근 키가 있습니다. 다른 Mac에서 실행 중이 아닌지,"
-                " 다른 곳에서 쓰는지 확인하고, 안 쓰면 지운 뒤 다시 실행하세요."
-            )
-    for key_id in ids:
-        delete_key(profile, user, key_id)
+    if keys:
+        raise RuntimeError(
+            f"계정 {user}에 접근 키가 이미 있습니다. 다른 Mac에서 실행 중이 아닌지, 다른 곳에서 쓰는지 확인하고,"
+            " 안 쓰면 AWS 콘솔에서 지운 뒤 다시 실행하세요."
+        )
     key = aws("iam", "create-access-key", "--user-name", user)["AccessKey"]
     added = repo_settings(bucket, key["AccessKeyId"], key["SecretAccessKey"], cipher)
     try:
-        write_conf(conf.replace("\n[mate]\n", f"\n{added}[mate]\n"))
+        updated = conf.replace("\n[mate]\n", f"\n{added}[mate]\n")
+        write_conf(updated, conf)
         # 새 접근 키가 AWS 전체에 퍼지는 데 시간이 걸려, 정상이어도 처음 몇 번은 거절될 수 있다.
         check_repository(attempts=12)
     except Exception:
         deleted = attempt(lambda: delete_key(profile, user, key["AccessKeyId"]))
-        restored = attempt(lambda: write_conf(conf))
+        restored = attempt(lambda: write_conf(conf, updated, conf))
         raise RuntimeError(
             "S3 연결 확인에 실패했습니다."
             f" 접근 키 삭제: {'완료' if deleted else f'실패(계정 {user}의 키를 직접 지우세요)'},"
