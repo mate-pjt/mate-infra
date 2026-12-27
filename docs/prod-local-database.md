@@ -26,15 +26,30 @@ sudo docker compose -p mate-prod-db -f ops/compose/prod-database.yaml up -d
 docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate stanza-create
 ```
 
-계정을 만들고, 같은 Flyway 버전인 테스트 DB에서 표 구조(표·번호표·색인·트리거)만 가져온다. 표 사이 연결(외래키)은 자료를 다 옮긴 뒤에 걸어 빠진 자료가 없는지 함께 확인한다.
+계정을 만들고, 같은 Flyway 버전인 테스트 DB에서 구조만 가져온다. 외래키는 자료를 다 옮긴 뒤에 걸어, 빠진 자료가 없는지 함께 확인한다.
 
 ```bash
-docker exec -i mate-prod-postgres psql -X -U mate_admin -d mate_prod < ops/database/prod-roles.sql
-docker exec -i mate-prod-postgres psql -X -U mate_admin -d mate_prod < ops/database/prod-local-roles.sql
-docker exec mate-test-postgres pg_dump -U mate_test_admin -d mate_test -n public --schema-only --no-owner --no-acl > schema.sql
+new="docker exec -i mate-prod-postgres"
+$new psql -X -U mate_admin -d mate_prod < ops/database/prod-roles.sql
+$new psql -X -U mate_admin -d mate_prod < ops/database/prod-local-roles.sql
+docker exec mate-test-postgres pg_dump -Fc -U mate_test_admin -d mate_test -n public --schema-only --no-owner --no-acl > schema.dump
+$new sh -c 'cat > /tmp/schema.dump && pg_restore -l /tmp/schema.dump > /tmp/all.list
+  grep -v -e "FK CONSTRAINT" -e " SCHEMA - public" -e "COMMENT - SCHEMA public" /tmp/all.list > /tmp/tables.list
+  grep "FK CONSTRAINT" /tmp/all.list > /tmp/fk.list' < schema.dump
+restore="pg_restore -U mate_admin -d mate_prod --role=mate_prod_app --no-owner --exit-on-error"
+$new $restore -L /tmp/tables.list /tmp/schema.dump   # 자료를 옮기기 전
+$new $restore -L /tmp/fk.list /tmp/schema.dump       # 자료를 모두 옮긴 뒤
 ```
 
-`schema.sql`은 `SET ROLE mate_prod_app` 뒤에 실행해 앱 계정이 표를 소유하게 한다. 그다음 읽기 전용 계정에 AWS와 같은 표의 `SELECT`만 준다.
+테스트 DB에만 따로 만든 함수·트리거가 섞이지 않았는지, 외래키까지 건 뒤 AWS와 비교한다. 결과가 한 줄이라도 다르면 전환하지 않는다.
+
+```bash
+python3 ops/database/prod-sql.py "$(cat ops/database/schema-fingerprint.sql)" | grep -oE '(col|idx|con|trg|fun|rel|ext)\|.*' | sed 's/ *$//' > aws.txt
+ssh mate-service docker exec -i mate-prod-postgres psql -X -At -U mate_admin -d mate_prod < ops/database/schema-fingerprint.sql > new.txt
+diff aws.txt new.txt
+```
+
+읽기 전용 계정은 mate-dev에서 `python3 ops/database/share-prod-local-readonly.py`를 실행해 AWS와 같은 비밀번호와 표 권한을 준다.
 
 ## 자료 옮기기
 

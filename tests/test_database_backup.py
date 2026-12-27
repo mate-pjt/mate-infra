@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -108,6 +109,54 @@ def test_s3_failure_deletes_key_even_when_config_cannot_be_restored(monkeypatch)
     with pytest.raises(RuntimeError, match="접근 키 삭제: 완료.*되돌리기: 실패"):
         module.main()
     assert "delete-access-key" in calls
+
+
+def test_failed_first_backup_can_be_retried_without_reconnecting(monkeypatch):
+    """연결 뒤 백업만 실패하면 키를 새로 만들지 않고 백업부터 다시 한다."""
+    module, calls = connect_with_failures(monkeypatch, ["backup"])
+    with pytest.raises(RuntimeError, match="다시 실행"):
+        module.main()
+    assert "delete-access-key" not in calls
+
+    module, calls = connect_with_failures(monkeypatch, [])
+    original = module.remote
+    connected = "[global]\nrepo2-type=s3\n\n[mate]\n"
+    monkeypatch.setattr(
+        module,
+        "remote",
+        lambda s, *a, **k: (
+            original(s, *a, **k) and connected if s.startswith("cat /") else original(s, *a, **k)
+        ),
+    )
+    module.main()
+    assert "create-access-key" not in calls
+
+
+def test_config_is_restored_even_when_key_deletion_times_out(monkeypatch):
+    module, calls = connect_with_failures(monkeypatch, ["stanza-create"])
+
+    def timeout(*args, **kwargs):
+        raise module.subprocess.TimeoutExpired("aws", 45)
+
+    monkeypatch.setattr(module.subprocess, "run", timeout)
+    with pytest.raises(RuntimeError, match="접근 키 삭제: 실패.*되돌리기: 완료"):
+        module.main()
+
+
+def test_daily_backup_fails_when_no_repository_is_configured(tmp_path):
+    """설정을 못 읽었는데 성공으로 끝나면 백업이 없는 것을 아무도 모른다."""
+    script = (DATABASE / "backup-prod-local.sh").read_text()
+    conf = tmp_path / "empty.conf"
+    conf.write_text("[global]\n")
+    for path in (conf, tmp_path / "missing.conf"):
+        changed = script.replace("/etc/mate/prod/postgres/pgbackrest.conf", str(path))
+        assert subprocess.run(["bash", "-c", changed], capture_output=True).returncode == 1
+
+
+def test_readonly_grants_follow_the_given_tables():
+    sql = load("share-prod-local-readonly").grant_sql("verifier", ["accounts"])
+    assert sql.index("REVOKE ALL") < sql.index("GRANT SELECT ON public.accounts")
+    assert sql.count("GRANT ") == 1
 
 
 def test_s3_settings_encrypt_backups():

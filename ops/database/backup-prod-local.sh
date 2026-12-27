@@ -7,7 +7,9 @@ conf=/etc/mate/prod/postgres/pgbackrest.conf
 type=diff
 [ "$(TZ=Asia/Seoul date +%u)" = 7 ] && type=full
 failed=0
-for repo in $(sed -n 's/^repo\([0-9]\)-cipher-type=.*/\1/p' "$conf"); do
+repos=$(sed -n 's/^repo\([0-9]\)-cipher-type=.*/\1/p' "$conf")
+[ -n "$repos" ] || { echo "백업 저장소 설정을 찾지 못했다: $conf" >&2; exit 1; }
+for repo in $repos; do
   docker exec -u postgres mate-prod-postgres \
     pgbackrest --stanza=mate --repo="$repo" --type="$type" backup || failed=1
 done
