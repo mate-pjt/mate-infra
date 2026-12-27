@@ -28,39 +28,23 @@ services:
     stop_grace_period: 2m
     command:
       - postgres
-      - -c
-      - hba_file=/etc/postgresql/pg_hba.conf
-      - -c
-      - ssl=on
-      - -c
-      - ssl_cert_file=/run/secrets/server.crt
-      - -c
-      - ssl_key_file=/run/secrets/server.key
-      - -c
-      - password_encryption=scram-sha-256
-      - -c
-      - max_connections=60
-      - -c
-      - shared_buffers=768MB
-      - -c
-      - effective_cache_size=2GB
-      - -c
-      - work_mem=8MB
-      - -c
-      - maintenance_work_mem=256MB
-      - -c
-      - max_wal_size=2GB
-      - -c
-      - random_page_cost=1.1
-      - -c
-      - log_min_duration_statement=3000
+      - --hba_file=/etc/postgresql/pg_hba.conf
+      - --ssl=on
+      - --ssl_cert_file=/run/secrets/server.crt
+      - --ssl_key_file=/run/secrets/server.key
+      - --password_encryption=scram-sha-256
+      - --max_connections=60
+      - --shared_buffers=768MB
+      - --effective_cache_size=2GB
+      - --work_mem=8MB
+      - --maintenance_work_mem=256MB
+      - --max_wal_size=2GB
+      - --random_page_cost=1.1
+      - --log_min_duration_statement=3000
       # 바뀐 내용을 늦어도 5분마다 백업 저장소로 보낸다.
-      - -c
-      - archive_mode=on
-      - -c
-      - archive_timeout=300
-      - -c
-      - archive_command=pgbackrest --stanza=mate archive-push %p
+      - --archive_mode=on
+      - --archive_timeout=300
+      - --archive_command=pgbackrest --stanza=mate archive-push %p
     healthcheck:
       test: [CMD-SHELL, "pg_isready -U mate_admin -d mate_prod"]
       interval: 5s

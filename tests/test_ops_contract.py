@@ -41,7 +41,7 @@ def test_prod_database_is_loopback_only_encrypted_and_archived():
     assert "POSTGRES_PASSWORD" not in database["environment"]
     assert database["environment"]["POSTGRES_DB"] == "mate_prod"
     assert set(document["volumes"]) == {"mate_prod_postgres", "mate_prod_postgres_backup"}
-    settings = dict(value.split("=", 1) for value in database["command"][2::2])
+    settings = dict(value[2:].split("=", 1) for value in database["command"][1:])
     assert settings["ssl"] == "on"
     assert settings["archive_mode"] == "on"
     assert settings["archive_command"] == "pgbackrest --stanza=mate archive-push %p"
