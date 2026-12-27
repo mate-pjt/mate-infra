@@ -133,16 +133,21 @@ def test_rollback_leaves_a_config_another_run_connected(monkeypatch):
     """다른 실행이 먼저 연결해 되돌리기를 건너뛰면, 그 설정을 지우라고 안내하지 않는다."""
     module, calls = connect_with_failures(monkeypatch, [])
     changed = SimpleNamespace(returncode=42, stdout="", stderr="")
-    original = module.run_remote
-    monkeypatch.setattr(
-        module,
-        "run_remote",
-        lambda script, *a, **k: changed if "sha256sum" in script else original(script, *a, **k),
-    )
+    original, writes = module.run_remote, []
+
+    def run_remote(script, *args, **kwargs):
+        if "sha256sum" in script:
+            writes.append(script)
+            return changed
+        return original(script, *args, **kwargs)
+
+    monkeypatch.setattr(module, "run_remote", run_remote)
     with pytest.raises(RuntimeError, match="되돌리기: 하지 않음") as error:
         module.main()
     assert "repo2 줄을 지우세요" not in str(error.value)
     assert "delete-access-key id" in calls
+    # 처음 쓰기가 거부됐으면 되돌리기 쓰기를 다시 시도하지 않는다.
+    assert len(writes) == 1
 
 
 def test_config_is_restored_even_when_key_deletion_times_out(monkeypatch):

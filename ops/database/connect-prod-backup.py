@@ -173,18 +173,27 @@ def connect(profile, conf, cipher):
         )
     key = aws("iam", "create-access-key", "--user-name", user)["AccessKey"]
     added = repo_settings(bucket, key["AccessKeyId"], key["SecretAccessKey"], cipher)
+    updated = conf.replace("\n[mate]\n", f"\n{added}[mate]\n")
+    changed_by_other = False
     try:
-        updated = conf.replace("\n[mate]\n", f"\n{added}[mate]\n")
-        write_conf(updated, conf)
+        try:
+            write_conf(updated, conf)
+        except ConfChanged:
+            changed_by_other = True
+            raise
         # 새 접근 키가 AWS 전체에 퍼지는 데 시간이 걸려, 정상이어도 처음 몇 번은 거절될 수 있다.
         check_repository(attempts=12)
     except Exception:
         deleted = attempt(lambda: delete_key(profile, user, key["AccessKeyId"]))
+        other = "하지 않음(다른 실행이 먼저 연결했습니다. 설정은 그대로 두세요)"
         try:
+            # 처음 쓰기부터 거부됐으면 이 실행이 쓴 것이 없으니 되돌리지 않는다.
+            if changed_by_other:
+                raise ConfChanged(other)
             write_conf(conf, updated, conf)
             restored = "완료"
         except ConfChanged:
-            restored = "하지 않음(다른 실행이 먼저 연결했습니다. 설정은 그대로 두세요)"
+            restored = other
         except Exception:
             restored = f"실패({CONF}의 repo2 줄을 지우세요)"
         raise RuntimeError(
