@@ -73,3 +73,35 @@ def test_schema_comparison_stops_when_nothing_was_read(monkeypatch):
     monkeypatch.setattr(module.subprocess, "run", lambda *a, **k: empty)
     with pytest.raises(SystemExit, match="비교하지 않았습니다"):
         module.query("command", "sql")
+
+
+def test_index_on_another_table_is_a_difference():
+    """조건 표기만 다른 색인은 같다고 보지만, 다른 표에 걸린 색인은 다르다고 본다."""
+    module = load("compare-prod-schema")
+    aws = {("idx", n): f"CREATE INDEX {n} ON public.a USING btree (id) WHERE ((x))" for n in "ij"}
+    local = {
+        ("idx", "i"): "CREATE INDEX i ON public.a USING btree (id) WHERE (x)",
+        ("idx", "j"): "CREATE INDEX j ON public.b USING btree (id) WHERE (x)",
+    }
+
+    def reparse(items):
+        return {
+            key: f"CREATE INDEX {key[1]} ON pg_temp_3.t0 USING btree (id) WHERE (x)"
+            for key, _ in items
+        }
+
+    assert module.differences(aws, local, reparse) == [("idx", "j")]
+
+
+def test_reparse_builds_only_temporary_objects_and_rolls_back():
+    module = load("compare-prod-schema")
+    sql = module.reparse_sql(
+        [
+            (("check", "a.c1"), "CHECK ((x > 0))"),
+            (("idx", "i"), "CREATE UNIQUE INDEX i ON public.a USING btree (id) WHERE (x > 0)"),
+        ]
+    )
+    assert sql.startswith("BEGIN;") and sql.endswith("ROLLBACK;\n")
+    assert "CREATE TEMP TABLE t0 (LIKE public.a);" in sql
+    assert "ALTER TABLE t0 ADD CONSTRAINT c CHECK ((x > 0));" in sql
+    assert "CREATE UNIQUE INDEX i ON t1 USING btree (id) WHERE (x > 0);" in sql

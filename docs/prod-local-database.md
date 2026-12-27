@@ -26,7 +26,13 @@ sudo docker compose -p mate-prod-db -f ops/compose/prod-database.yaml up -d
 docker exec -u postgres mate-prod-postgres pgbackrest --stanza=mate stanza-create
 ```
 
-계정을 만들고, 같은 Flyway 버전인 테스트 DB에서 구조만 가져온다. 외래키는 자료를 다 옮긴 뒤에 걸어, 빠진 자료가 없는지 함께 확인한다.
+먼저 mate-dev에서 구조를 가져올 테스트 DB가 AWS와 같은지 확인한다. 테스트 DB에만 있는 함수·트리거가 운영에 들어가지 않게 하기 위해서다. `PASS`가 아니면 가져오지 않는다.
+
+```bash
+python3 ops/database/compare-prod-schema.py --test-source
+```
+
+계정을 만들고, 테스트 DB에서 구조만 가져온다. 외래키는 자료를 다 옮긴 뒤에 걸어, 빠진 자료가 없는지 함께 확인한다.
 
 ```bash
 new="docker exec -i mate-prod-postgres"
@@ -41,7 +47,7 @@ $new $restore -L /tmp/tables.list /tmp/schema.dump   # 자료를 옮기기 전
 $new $restore -L /tmp/fk.list /tmp/schema.dump       # 자료를 모두 옮긴 뒤
 ```
 
-테스트 DB에만 있는 함수·트리거가 섞였을 수 있으므로, **자료를 넣기 전에** AWS와 비교해 `PASS`를 확인한다. 외래키까지 건 뒤에는 `--before-data` 없이 한 번 더 한다.
+가져온 결과도 자료를 넣기 전에 비교한다. 외래키까지 건 뒤에는 `--before-data` 없이 한 번 더 한다.
 
 ```bash
 python3 ops/database/compare-prod-schema.py --before-data

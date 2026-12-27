@@ -17,6 +17,12 @@ LOCAL = (
 )
 
 
+BLOCK = (
+    "ALTER ROLE mate_prod_readonly NOLOGIN;\n"
+    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'mate_prod_readonly';\n"
+)
+
+
 def load(name):
     """파일 이름에 '-'가 있는 옆 스크립트를 불러온다."""
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
@@ -31,7 +37,7 @@ def grant_sql(verifier, tables):
         "BEGIN;\nSET LOCAL standard_conforming_strings = on;\n"
         # 비밀번호 검증값이 느린 SQL·오류 기록에 남지 않게 한다.
         "SET LOCAL log_min_duration_statement = -1;\nSET LOCAL log_min_error_statement = panic;\n"
-        f"ALTER ROLE mate_prod_readonly PASSWORD '{verifier}';\nSET LOCAL ROLE mate_prod_app;\n"
+        f"ALTER ROLE mate_prod_readonly LOGIN PASSWORD '{verifier}';\nSET LOCAL ROLE mate_prod_app;\n"
         "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM mate_prod_readonly;\n"
         + "".join(f"GRANT SELECT ON public.{table} TO mate_prod_readonly;\n" for table in tables)
         + "COMMIT;\n"
@@ -57,8 +63,15 @@ def main():
     ssh(LOCAL, grant_sql(load("bootstrap-prod").scram_verifier(env["password"]), tables))
     login = prod_sql.remote_command("localhost").replace("PGPORT=5432", "PGPORT=25432")
     login = login.replace(prod_sql.REMOTE_CA, "/etc/mate/prod/postgres/ca.crt") + " -q -At"
-    if ssh(login, f"{env['password']}\n{load('readonly-prod').VERIFY_SQL}").strip() != "t":
-        raise SystemExit("읽기 전용 계정의 권한이 예상과 다릅니다. 이 계정을 쓰지 마세요.")
+    check = f"{env['password']}\n{load('readonly-prod').VERIFY_SQL}"
+    try:
+        verified = ssh(login, check).strip() == "t"
+    except SystemExit:
+        verified = False
+    if not verified:
+        # 접속해 봐야 알 수 있어 확정한 뒤에 확인한다. 틀리면 계정을 바로 막고 열린 연결도 끊는다.
+        ssh(LOCAL, BLOCK)
+        raise SystemExit("권한이 예상과 달라 서버 DB의 읽기 전용 계정을 막았습니다.")
     print(f"PASS: 읽기 전용 계정에 표 {len(tables)}개의 조회 권한을 줬습니다.")
 
 
