@@ -297,7 +297,12 @@ def test_writer_inventory_accepts_prod_database(inventory_fixture):
         {"project": "other"},
         {"service": "backend"},
         {"mounts": [{"Source": "/etc/mate/prod/identity"}]},
-        {"mounts": [{"Source": "/etc/mate/prod"}]},
+        {"mounts": []},
+        {"mounts": [{"Source": "/var/lib/docker/volumes/mate_prod_postgres/_data"}]},
+        *(
+            {"mounts": [{"Source": "/etc/mate/prod/postgres/server.key"}, {"Source": source}]}
+            for source in ("/etc/mate/prod/identity", "/etc/mate/prod", "/etc/mate", "/etc", "/")
+        ),
     ],
 )
 def test_writer_inventory_rejects_container_posing_as_prod_database(inventory_fixture, changes):

@@ -25,15 +25,15 @@ PROD_DATABASE = {"name": "/mate-prod-postgres", "project": "mate-prod-db", "serv
 
 
 def is_prod_database(info):
-    """이 서버에서 도는 운영 DB인지 본다. 이름만 같은 다른 컨테이너는 인정하지 않는다."""
+    """이 서버에서 도는 운영 DB인지 본다. 이름만 같거나 다른 폴더까지 보는 컨테이너는 인정하지 않는다."""
+    sources = [mount.get("Source", "") for mount in info["mounts"]]
+    config = [source for source in sources if source.startswith("/etc/mate/prod/postgres/")]
+    volumes = [source for source in sources if source.startswith("/var/lib/docker/volumes/")]
     return (
         all(info[key] == value for key, value in PROD_DATABASE.items())
         and info["image"].startswith("mate-prod-postgres:")
-        and all(
-            mount["Source"].startswith("/etc/mate/prod/postgres/")
-            for mount in info["mounts"]
-            if mount.get("Source", "").startswith("/etc/mate/prod")
-        )
+        and bool(config)
+        and len(config) + len(volumes) == len(sources)
     )
 
 
