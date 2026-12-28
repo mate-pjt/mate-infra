@@ -21,6 +21,21 @@ TERMINAL_PHASES = {"complete", "deferred-busy"}
 SOURCE = "https://github.com/mate-pjt/mate-backend"
 ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/root", "LC_ALL": "C"}
 CONTAINER_SCOPE = re.compile(r"0::/system\.slice/docker-([0-9a-f]{64})\.scope(?:/|\n)")
+PROD_DATABASE = {"name": "/mate-prod-postgres", "project": "mate-prod-db", "service": "postgres"}
+
+
+def is_prod_database(info):
+    """이 서버에서 도는 운영 DB인지 본다. 이름만 같거나 다른 폴더까지 보는 컨테이너는 인정하지 않는다."""
+    sources = [mount.get("Source", "") for mount in info["mounts"]]
+    config = [source for source in sources if source.startswith("/etc/mate/prod/postgres/")]
+    volumes = [source for source in sources if source.startswith("/var/lib/docker/volumes/")]
+    return (
+        all(info[key] == value for key, value in PROD_DATABASE.items())
+        and info["image"].startswith("mate-prod-postgres:")
+        and bool(config)
+        and len(config) + len(volumes) == len(sources)
+    )
+
 
 # A full gate with a different function, owner, trigger, or transaction identity
 # is not this operation's gate. OIDs alone do not detect CREATE OR REPLACE.
@@ -671,8 +686,10 @@ class Production:
             backend_image = info["image"].startswith(self.h.REPOSITORY)
             if info["running"] or info["restarting"] or info["pid"]:
                 if (
-                    prod_mount or backend_image or name.startswith("mate-prod-")
-                ) and not is_backend:
+                    (prod_mount or backend_image or name.startswith("mate-prod-"))
+                    and not is_backend
+                    and not is_prod_database(info)
+                ):
                     raise RuntimeError("Unmanaged Backend writer container.")
                 # Account for processes in non-Backend containers regardless of
                 # user naming; host uid 10001 and JVMs remain restricted.

@@ -426,6 +426,7 @@ OID·xmin·정의로 식별한다. 닫을 때는 같은 table lock 안에서 최
 정상 상태, closed+idle gate를 함께 검사한다. 기존 readiness 검사에 scheduler 생략 옵션을 넣지 않는다.
 그 밖의 timeout·취소·기록 실패에서 자동 복구·재시도·강제 종료는 하지 않는다.
 writer inventory만 예외로, 임시 컨테이너가 사라져 docker 명령이 실패하면 처음부터 최대 두 번 다시 센다.
+같은 서버의 운영 DB 컨테이너(`mate-prod-postgres`)는 이름·Compose project·이미지·설정 폴더가 모두 맞을 때만 Backend가 아닌 것으로 인정한다.
 이미 open이 가능해진 `restoring-admission` 이후에는 새 작업을 다시 중단하지 않는다.
 
 최초 설치는 별도 관리자 승인 대상이다. 도구 설치는 두 lock 아래 파일별 fsync 게시와
