@@ -137,8 +137,8 @@ prod 역할은 해당 SES identity·configuration set과 `noreply@<domain>` 발�
 | test·prod | `mate.company-document.storage.bucket` |
 | prod | `spring.datasource.url`, `mate.mail.ses.region`, `mate.mail.ses.configuration-set-name`, `mate.notification-email.from`, `mate.company-membership.invitation-mail.from` |
 
-prod JDBC URL은 생성한 RDS 주소와 DB 이름에 `sslmode=verify-full` 및
-`sslrootcert=/run/rds-ca-bundle.pem`을 연결한다. 앱 사용자와 비밀번호는 별도 입력이다.
+prod JDBC URL은 `mate-service` 안의 운영 DB(`localhost:25432/mate_prod`)를 가리키고 `sslmode=verify-full` 및
+`sslrootcert=/run/rds-ca-bundle.pem`을 쓴다. 이 파일에는 서버 DB의 CA(`/etc/mate/prod/postgres/ca.crt`)도 들어 있어야 한다. 앱 사용자와 비밀번호는 별도 입력이다.
 SSM 비밀번호 변경만으로 DB 사용자 비밀번호가 바뀌지는 않는다. 마이그레이션 계정의
 암호는 앱 SSM 경로에 게시하지 않는다. 테스트 DB와 Mailpit의 주소는 VM 네트워크에 맞춘다.
 

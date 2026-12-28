@@ -2,29 +2,34 @@
 
 사용: python3 ops/database/prod-sql.py "select ..."   (SQL을 주지 않으면 Mac에서는 psql 대화형 창)
 
-- Mac: mate-admin AWS 프로필로 DB 주소와 읽기 전용 비밀번호(SSM)를 받아 로컬 psql로 접속한다.
-  CA는 공개 AWS RDS global bundle을 ~/.cache/mate/에 한 번 받아 둔다.
+운영 DB는 mate-service 안의 mate-prod-postgres(127.0.0.1:25432)다. 밖에서는 바로 닿지 않아 mate-service를 거친다.
+
+- Mac: mate-admin AWS 프로필로 읽기 전용 비밀번호(SSM)를 받고, mate-service로 SSH 터널을 열어 로컬 psql로
+  접속한다. CA는 mate-service의 /etc/mate/rds-ca-bundle.pem(서버 DB CA 포함)을 ~/.cache/mate/에 받아 둔다.
 - mate-dev: readonly-prod.py --share-with-mate-dev가 넣은 ~/.config/mate/prod-readonly.env가 있으면
-  mate-service를 거쳐 접속한다(mate-dev에는 AWS 자격증명과 DB 경로가 없다). 비밀번호는 ssh 표준 입력의
-  첫 줄로만 넘기고, mate-service의 postgres 이미지 psql이 /etc/mate/rds-ca-bundle.pem으로 TLS를 검증한다.
+  mate-service에서 psql을 돌린다(mate-dev에는 AWS 자격증명이 없다). 비밀번호는 ssh 표준 입력의
+  첫 줄로만 넘기고, psql이 /etc/mate/rds-ca-bundle.pem으로 TLS를 검증한다.
 - 비밀번호는 명령 인자·출력에 넣지 않는다. 쓰기는 계정 권한상 DB가 거절한다.
 """
 
 import json
 import os
 import shlex
+import socket
 import subprocess
 import sys
-import urllib.request
+import time
 from pathlib import Path
 
 ROLE = "mate_prod_readonly"
 DATABASE = "mate_prod"
 PARAMETER = "/mate/prod/readonly/password"
 MATE_DEV_ENV = Path("~/.config/mate/prod-readonly.env").expanduser()
-CA_URL = "https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem"
-CA_CACHE = Path("~/.cache/mate/rds-global-bundle.pem").expanduser()
+CA_CACHE = Path("~/.cache/mate/prod-db-ca.pem").expanduser()
 REMOTE_IMAGE = "postgres:16"
+# 서버 인증서의 이름(SAN)이 localhost라 이 이름으로 접속해야 verify-full을 통과한다.
+DB_HOST = "localhost"
+DB_PORT = 25432
 REMOTE_CA = "/etc/mate/rds-ca-bundle.pem"
 
 
@@ -35,15 +40,19 @@ def read_env(path):
         key, sep, value = line.partition("=")
         if sep:
             values[key.strip()] = value.strip()
-    if not values.get("host") or not values.get("password"):
+    if not values.get("password"):
         raise RuntimeError(
-            f"{path}에 host·password가 없습니다. readonly-prod.py를 다시 실행하세요."
+            f"{path}에 password가 없습니다. docs/prod-readonly-sql.md의 비밀번호 바꾸기 두 단계를 따르세요."
         )
     return values
 
 
-def remote_command(host):
-    """mate-service에서 돌 명령. 표준 입력 첫 줄을 비밀번호로 읽고 나머지를 psql에 넘긴다."""
+def remote_command(host=DB_HOST):
+    """mate-service에서 돌 명령. 표준 입력 첫 줄을 비밀번호로 읽고 나머지를 psql에 넘긴다.
+
+    host를 주지 않으면 서버 DB에 접속한다. 다른 주소(전환 전 AWS DB)는 5432 포트로 접속한다.
+    """
+    port = DB_PORT if host == DB_HOST else 5432
     docker = [
         "docker",
         "run",
@@ -56,7 +65,7 @@ def remote_command(host):
         "-e",
         f"PGHOST={host}",
         "-e",
-        "PGPORT=5432",
+        f"PGPORT={port}",
         "-e",
         f"PGDATABASE={DATABASE}",
         "-e",
@@ -84,7 +93,7 @@ def run_via_mate_service(sql):
     """mate-dev에서 mate-service를 거쳐 조회한다."""
     env = read_env(MATE_DEV_ENV)
     result = subprocess.run(
-        ["ssh", "mate-service", remote_command(env["host"])],
+        ["ssh", "mate-service", remote_command()],
         input=env["password"] + "\n" + sql + "\n",
         text=True,
         timeout=180,
@@ -117,26 +126,52 @@ def aws(*args):
 
 
 def ca_bundle():
-    """공개 RDS CA bundle을 처음 한 번 받아 둔다."""
-    if not CA_CACHE.exists():
-        CA_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(CA_URL, timeout=30) as response:
-            CA_CACHE.write_bytes(response.read())
+    """mate-service의 CA 묶음을 받아 둔다. 서버 DB 인증서를 검증하는 데 쓴다."""
+    CA_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        ["ssh", "mate-service", f"cat {REMOTE_CA}"], capture_output=True, timeout=30
+    )
+    if result.returncode or b"BEGIN CERTIFICATE" not in result.stdout:
+        raise RuntimeError("mate-service에서 DB 인증서를 받지 못했습니다. VPN과 SSH를 확인하세요.")
+    CA_CACHE.write_bytes(result.stdout)
     return CA_CACHE
 
 
+def free_port():
+    """터널에 쓸 빈 로컬 포트를 고른다."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def open_tunnel(port):
+    """mate-service의 DB 포트를 로컬 port로 잇는 SSH 터널을 열고, 연결될 때까지 기다린다."""
+    tunnel = subprocess.Popen(
+        ["ssh", "-N", "-o", "ExitOnForwardFailure=yes"]
+        + ["-L", f"127.0.0.1:{port}:127.0.0.1:{DB_PORT}", "mate-service"]
+    )
+    for _ in range(50):
+        if tunnel.poll() is not None:
+            break
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return tunnel
+        except OSError:
+            time.sleep(0.2)
+    tunnel.terminate()
+    raise RuntimeError("mate-service로 터널을 열지 못했습니다. VPN과 SSH를 확인하세요.")
+
+
 def run_on_mac(sql):
-    """Mac에서 AWS로 접속 정보를 받아 로컬 psql로 조회한다. SQL이 없으면 대화형으로 연다."""
-    host = aws("rds", "describe-db-instances", "--db-instance-identifier", "mate-prod-postgres")[
-        "DBInstances"
-    ][0]["Endpoint"]["Address"]
+    """Mac에서 비밀번호를 SSM에서 받고 터널로 로컬 psql을 연다. SQL이 없으면 대화형으로 연다."""
     password = aws("ssm", "get-parameter", "--name", PARAMETER, "--with-decryption")["Parameter"][
         "Value"
     ]
+    port = free_port()
     env = {key: value for key, value in os.environ.items() if not key.startswith("PG")}
     env.update(
-        PGHOST=host,
-        PGPORT="5432",
+        PGHOST=DB_HOST,
+        PGPORT=str(port),
         PGDATABASE=DATABASE,
         PGUSER=ROLE,
         PGPASSWORD=password,
@@ -146,7 +181,11 @@ def run_on_mac(sql):
         PGAPPNAME="mate-prod-sql",
     )
     command = ["psql", "-X", "-v", "ON_ERROR_STOP=1"] + (["-c", sql] if sql else [])
-    return subprocess.run(command, env=env).returncode
+    tunnel = open_tunnel(port)
+    try:
+        return subprocess.run(command, env=env).returncode
+    finally:
+        tunnel.terminate()
 
 
 def main(argv):

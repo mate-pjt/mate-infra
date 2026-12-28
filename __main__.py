@@ -203,15 +203,10 @@ if context.stack in {"test", "prod"}:
                 configuration_set_name=email.configuration_set_name,
             )
         )
-        generated_parameters["spring.datasource.url"] = pulumi.Output.all(
-            host=database.host,
-            port=database.port,
-            name=database.database_name,
-        ).apply(
-            lambda db: (
-                f"jdbc:postgresql://{db['host']}:{db['port']}/{db['name']}"
-                "?sslmode=verify-full&sslrootcert=/run/rds-ca-bundle.pem"
-            )
+        # 운영 DB는 백엔드와 같은 서버(mate-service)의 mate-prod-postgres다. RDS로 되돌리려면 이 커밋을 되돌린다.
+        generated_parameters["spring.datasource.url"] = (
+            "jdbc:postgresql://localhost:25432/mate_prod"
+            "?sslmode=verify-full&sslrootcert=/run/rds-ca-bundle.pem"
         )
 
     backend_config = BackendParametersConfig.from_pulumi().with_generated(generated_parameters)
