@@ -41,7 +41,9 @@ def read_env(path):
         if sep:
             values[key.strip()] = value.strip()
     if not values.get("password"):
-        raise RuntimeError(f"{path}에 password가 없습니다. readonly-prod.py를 다시 실행하세요.")
+        raise RuntimeError(
+            f"{path}에 password가 없습니다. docs/prod-readonly-sql.md의 비밀번호 바꾸기 두 단계를 따르세요."
+        )
     return values
 
 
