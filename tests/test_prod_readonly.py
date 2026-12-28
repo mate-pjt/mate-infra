@@ -201,6 +201,13 @@ def test_mate_dev_route_reads_password_from_first_stdin_line(monkeypatch, tmp_pa
     assert kwargs["input"] == f"{SECRET}\nselect 1\n"
 
 
+def test_remote_command_keeps_host_argument_for_share_script():
+    """#42의 share-prod-local-readonly.py는 AWS 주소와 localhost를 직접 넘겨 부른다."""
+    assert "PGPORT=25432" in prod_sql.remote_command("localhost")
+    old = prod_sql.remote_command("db.example.internal")
+    assert "PGHOST=db.example.internal" in old and "PGPORT=5432" in old
+
+
 def test_mate_dev_route_requires_sql(monkeypatch, tmp_path):
     env_file = tmp_path / "prod-readonly.env"
     env_file.write_text("host=h\npassword=p\n")

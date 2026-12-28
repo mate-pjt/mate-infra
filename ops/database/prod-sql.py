@@ -47,8 +47,12 @@ def read_env(path):
     return values
 
 
-def remote_command():
-    """mate-service에서 돌 명령. 표준 입력 첫 줄을 비밀번호로 읽고 나머지를 psql에 넘긴다."""
+def remote_command(host=DB_HOST):
+    """mate-service에서 돌 명령. 표준 입력 첫 줄을 비밀번호로 읽고 나머지를 psql에 넘긴다.
+
+    host를 주지 않으면 서버 DB에 접속한다. 다른 주소(전환 전 AWS DB)는 5432 포트로 접속한다.
+    """
+    port = DB_PORT if host == DB_HOST else 5432
     docker = [
         "docker",
         "run",
@@ -59,9 +63,9 @@ def remote_command():
         "-e",
         "PGPASSWORD",
         "-e",
-        f"PGHOST={DB_HOST}",
+        f"PGHOST={host}",
         "-e",
-        f"PGPORT={DB_PORT}",
+        f"PGPORT={port}",
         "-e",
         f"PGDATABASE={DATABASE}",
         "-e",
