@@ -296,7 +296,7 @@ def test_second_run_stops_without_touching_first_runs_request(monkeypatch, tmp_p
     )
     with pytest.raises(RuntimeError) as error:
         readonly.main()
-    assert "다른 readonly-prod.py 실행이 진행 중" in str(error.value)
+    assert "다른 운영 DB 스크립트 실행이 진행 중" in str(error.value)
     assert in_use.exists()
     os.close(first)
 

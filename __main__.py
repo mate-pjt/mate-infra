@@ -19,6 +19,7 @@ if stack != "test" and not (stack in {"shared", "prod"} and (is_preview or appro
 
 from mate_infra.components.backend_parameters import BackendParameters
 from mate_infra.components.database import Database
+from mate_infra.components.database_backup import DatabaseBackup
 from mate_infra.components.document_storage import DocumentStorage
 from mate_infra.components.edge import Edge, create_dkim_dns, create_mail_from_dns
 from mate_infra.components.email import Email, ses_backend_parameters
@@ -117,6 +118,10 @@ elif context.stack == "prod":
         database_subnet_ids=database_subnet_ids,
         vpn_security_group_id=vpn_security_group_id,
     )
+
+    # 서버(mate-service)에서 도는 운영 DB의 백업 저장소
+    database_backup = DatabaseBackup(context.resource_name("database-backup"), context=context)
+    pulumi.export("databaseBackupBucket", database_backup.bucket_name)
 
     pulumi.export("databaseHost", database.host)
     pulumi.export("databasePort", database.port)
