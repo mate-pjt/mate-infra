@@ -265,6 +265,48 @@ def test_writer_inventory_rejects_unmanaged_backend_container(inventory_fixture,
     assert f.top_calls == []
 
 
+def prod_database(**changes):
+    return (
+        inventory_container(
+            name="/mate-prod-postgres",
+            image="mate-prod-postgres:16.15-pgbackrest2.60.2",
+            project="mate-prod-db",
+            service="postgres",
+            mounts=[
+                {"Source": "/etc/mate/prod/postgres/server.key"},
+                {"Source": "/var/lib/docker/volumes/mate_prod_postgres/_data"},
+            ],
+        )
+        | changes
+    )
+
+
+def test_writer_inventory_accepts_prod_database(inventory_fixture):
+    """운영 DB는 이름과 설정 폴더가 운영 Backend와 비슷하지만 Backend가 아니다."""
+    f = inventory_fixture
+    f.containers.append(prod_database())
+    f.production.writer_inventory({})
+    assert f.top_calls == ["other-id"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"name": "/mate-prod-postgres-2"},
+        {"image": IMAGE},
+        {"project": "other"},
+        {"service": "backend"},
+        {"mounts": [{"Source": "/etc/mate/prod/identity"}]},
+        {"mounts": [{"Source": "/etc/mate/prod"}]},
+    ],
+)
+def test_writer_inventory_rejects_container_posing_as_prod_database(inventory_fixture, changes):
+    f = inventory_fixture
+    f.containers.append(prod_database(**changes))
+    with pytest.raises(RuntimeError, match="Unmanaged Backend writer container"):
+        f.production.writer_inventory({})
+
+
 @pytest.mark.parametrize(
     "changes,message",
     [
