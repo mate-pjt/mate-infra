@@ -193,6 +193,9 @@ def test_mate_dev_route_reads_password_from_first_stdin_line(monkeypatch, tmp_pa
     remote = command[2]
     assert remote.startswith("IFS= read -r PGPASSWORD; export PGPASSWORD; exec docker run")
     assert "PGSSLMODE=verify-full" in remote and "PGUSER=mate_prod_readonly" in remote
+    # 운영 DB는 mate-service 안의 서버 DB다. 예전 RDS 주소로 가면 옛 자료를 본다.
+    assert "PGHOST=localhost" in remote and "PGPORT=25432" in remote
+    assert "db.example.internal" not in remote
     assert "/etc/mate/rds-ca-bundle.pem:/ca.pem:ro" in remote
     assert SECRET not in remote
     assert kwargs["input"] == f"{SECRET}\nselect 1\n"
@@ -211,11 +214,16 @@ def test_mac_route_keeps_password_out_of_arguments(monkeypatch, tmp_path):
     monkeypatch.setattr(prod_sql, "MATE_DEV_ENV", tmp_path / "missing.env")
     monkeypatch.setattr(prod_sql, "ca_bundle", lambda: tmp_path / "ca.pem")
     monkeypatch.setenv("PGSERVICE", "unexpected-service")
-    answers = {
-        "rds": {"DBInstances": [{"Endpoint": {"Address": "db.example.internal"}}]},
-        "ssm": {"Parameter": {"Value": SECRET}},
-    }
+    answers = {"ssm": {"Parameter": {"Value": SECRET}}}
     monkeypatch.setattr(prod_sql, "aws", lambda *args: answers[args[0]])
+    monkeypatch.setattr(prod_sql, "free_port", lambda: 41234)
+    tunnels = []
+
+    class Tunnel:
+        def terminate(self):
+            tunnels.append("closed")
+
+    monkeypatch.setattr(prod_sql, "open_tunnel", lambda port: tunnels.append(port) or Tunnel())
     calls = capture(monkeypatch, prod_sql)
     assert prod_sql.main(["select 1"]) == 0
     command, kwargs = calls[0]
@@ -223,6 +231,8 @@ def test_mac_route_keeps_password_out_of_arguments(monkeypatch, tmp_path):
     env = kwargs["env"]
     assert env["PGPASSWORD"] == SECRET and env["PGUSER"] == "mate_prod_readonly"
     assert env["PGSSLMODE"] == "verify-full" and "PGSERVICE" not in env
+    assert (env["PGHOST"], env["PGPORT"]) == ("localhost", "41234")
+    assert tunnels == [41234, "closed"]
 
 
 def test_failure_after_password_change_says_how_to_recover(monkeypatch, tmp_path):
