@@ -14,7 +14,7 @@ config:
   backend:plainParameters:
     mate.notification-email.from: team.matespace@gmail.com
     mate.company-membership.invitation-mail.from: team.matespace@gmail.com
-    mate.auth.http.frontend-origin: https://local.mate-bid.com:3000
+    mate.auth.http.frontend-origin: https://dev.mate-bid.com
     mate.jwt.current-key.id: test-20260914-v1
     mate.auth.google.client-id: 1078552875836-j6kb53e48sfotqlqqvi72q9utd1ru2ah.apps.googleusercontent.com
     spring.datasource.url: jdbc:postgresql://10.60.0.2:15432/mate_test
