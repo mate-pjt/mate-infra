@@ -235,6 +235,14 @@ def test_public_web_port_never_exposes_airflow(site, name):
     assert f"name={name} port={web_port}\n" in (ops / "web/deploy-web.sh").read_text()
 
 
+def test_only_test_web_is_hidden_from_search():
+    """테스트 화면만 검색에서 빼고, 운영 화면은 검색에 나오게 둔다."""
+    caddy = (Path(__file__).parents[1] / "ops/caddy/mate.caddy").read_text()
+    blocks = dict(re.findall(r"^(\S+) \{\n(.*?)^\}", caddy, re.S | re.M))
+    assert 'X-Robots-Tag "noindex, nofollow"' in blocks["dev.mate-bid.com"]
+    assert "X-Robots-Tag" not in blocks["mate-bid.com"]
+
+
 def run_web_deploy(tmp_path, *args, broken=""):
     """가짜 docker와 임시 저장소로 deploy-web.sh를 끝까지 돌리고, 종료 코드와 docker 호출을 돌려준다.
 
