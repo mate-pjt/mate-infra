@@ -21,6 +21,18 @@ mate-bid.com {
     reverse_proxy 10.50.0.32:18090
 }
 
+# 테스트 화면. 검색 결과에 운영 화면과 섞여 나오지 않게 한다.
+dev.mate-bid.com {
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options nosniff
+        X-Frame-Options SAMEORIGIN
+        Referrer-Policy strict-origin-when-cross-origin
+        X-Robots-Tag "noindex, nofollow"
+    }
+    reverse_proxy 10.50.0.32:18092
+}
+
 # 백엔드는 https://mate-bid.com에서 온 요청만 허용하므로 www는 넘겨 보낸다.
 www.mate-bid.com {
     redir https://mate-bid.com{uri} permanent
