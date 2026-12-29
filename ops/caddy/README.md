@@ -13,7 +13,7 @@
 
 ## 운영 화면 (`mate-bid.com`)
 
-화면은 `mate-service`의 `mate-web` 컨테이너(127.0.0.1:18090)에서 돈다. API와 같은 길(Caddy → VPN EC2 → `mate-service`)을 쓰고 HAProxy는 거치지 않는다. 18082는 Airflow API가 쓰므로 화면에 쓰거나 전달 범위에 넣지 않는다. 테스트 화면은 `deploy-web.sh test <커밋>`으로 `mate-web-test` 컨테이너(127.0.0.1:18092)에 띄운다. 아직 밖에서 들어오는 길은 없다.
+화면은 `mate-service`의 `mate-web` 컨테이너(127.0.0.1:18090)에서 돈다. API와 같은 길(Caddy → VPN EC2 → `mate-service`)을 쓰고 HAProxy는 거치지 않는다. 18082는 Airflow API가 쓰므로 화면에 쓰거나 전달 범위에 넣지 않는다. 테스트 화면은 아래 "테스트 화면" 절을 따른다.
 
 처음 한 번, 이 순서로 연결한다. 앞 단계가 확인된 뒤에만 다음으로 간다.
 
@@ -25,3 +25,16 @@
 6. Caddy 호스트에 `mate.caddy`의 `mate-bid.com`, `www.mate-bid.com` 블록을 추가하고 검증한 뒤 reload한다. Cartify 블록은 건드리지 않는다.
 
 내릴 때는 6번 블록을 지우고 reload한다. API에는 영향이 없다.
+
+## 테스트 화면 (`dev.mate-bid.com`)
+
+`deploy-web.sh test <커밋>`으로 `mate-web-test` 컨테이너(127.0.0.1:18092)에 띄운다. 운영 화면과 같은 길을 쓰고 포트만 18092다. 연결하는 순서도 위와 같다.
+
+1. `deploy-web.sh test <커밋>`을 실행하고 `mate-service`에서 `curl http://127.0.0.1:18092/qna`가 200인지 본다.
+2. `mate-service`에서 `systemctl enable --now mate-api@18092.socket`을 실행한다.
+3. VPN EC2에 새 `vpn-forward.sh`를 설치하고 실행한다. 18092 규칙만 더해진다.
+4. VPN EC2 보안 그룹에 Caddy 사설 IP(10.50.0.209/32)의 TCP 18092를 허용한다.
+5. Cloudflare에서 `dev`의 CNAME(옛 Vercel)을 지우고 `edge:apiProxyIpv4` 주소의 DNS 전용 A 레코드로 만든다.
+6. Caddy 호스트에 `mate.caddy`의 `dev.mate-bid.com` 블록만 추가하고 검증한 뒤 reload한다.
+
+내릴 때는 6번 블록만 지우고 reload한다. 운영 화면과 API에는 영향이 없다.

@@ -213,7 +213,10 @@ def test_prod_database_app_can_run_flyway_without_admin_role():
     assert "DROP ROLE" not in sql
 
 
-def test_public_web_port_never_exposes_airflow():
+@pytest.mark.parametrize(
+    ("site", "name"), [("mate-bid.com", "mate-web"), ("dev.mate-bid.com", "mate-web-test")]
+)
+def test_public_web_port_never_exposes_airflow(site, name):
     """화면을 공개하는 경로가 mate-service의 Airflow API(18082)를 함께 열지 않는다."""
     ops = Path(__file__).parents[1] / "ops"
     prod = (ops.parent / "Pulumi.prod.yaml").read_text()
@@ -224,12 +227,12 @@ def test_public_web_port_never_exposes_airflow():
     assert not any(r[0] <= airflow_port <= r[-1] for r in ranges)
 
     web_port = re.search(
-        r"\nmate-bid\.com \{.*?reverse_proxy \S+:(\d+)",
+        rf"\n{re.escape(site)} \{{.*?reverse_proxy \S+:(\d+)",
         (ops / "caddy/mate.caddy").read_text(),
         re.S,
     )[1]
     assert int(web_port) in {r[0] for r in ranges}
-    assert f"name=mate-web port={web_port}\n" in (ops / "web/deploy-web.sh").read_text()
+    assert f"name={name} port={web_port}\n" in (ops / "web/deploy-web.sh").read_text()
 
 
 def run_web_deploy(tmp_path, *args, broken=""):
