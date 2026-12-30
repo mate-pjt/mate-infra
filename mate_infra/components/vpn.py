@@ -269,6 +269,9 @@ class WireGuardGateway(pulumi.ComponentResource):
             tags=context.resource_tags("vpn"),
             opts=pulumi.ResourceOptions(
                 parent=self,
+                # 부팅 스크립트가 바뀌면 서버가 교체되어, 서버에 직접 넣은 VPN 연결과
+                # 전달 규칙이 사라진다. 스크립트는 새로 만들 때만 쓴다.
+                ignore_changes=["user_data"],
                 depends_on=[
                     instance_policy,
                     wireguard_ingress,

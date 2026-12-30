@@ -184,9 +184,9 @@ matching PostUp/PostDown port lists and corresponding live rules, and verify
 VPN readiness without restarting WireGuard. Preserve the existing SSH exception.
 Do not dump the config: it contains the private key. A reviewed root-only backup
 is needed for rollback. This persists across reboot; the source handles future
-EC2 creation. The instance uses `user_data_replace_on_change=True`, so a later
-Pulumi preview may propose replacement. Do not apply that replacement merely to
-reconcile this live ACL correction; review it as a separate VPN maintenance step.
+EC2 creation. The existing instance ignores `user_data` changes, so Pulumi does not
+propose replacement for this live ACL correction. Review any replacement as a
+separate VPN maintenance step.
 
 ## Recovery
 
