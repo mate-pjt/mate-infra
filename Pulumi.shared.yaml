@@ -1,7 +1,7 @@
 config:
   # Cloudflare API 인증: 기존 shared 스택의 암호화된 설정
   cloudflare:apiToken:
-    secure: AAABAHtYn3jcfB8/WGze6sAx3bJk5vUymZ7m0cnIt5/e/BYEzTUHd4eC9ju4HrG+Mhc2T9juo0mPYVeGq3GXRykJkEtQYGPMt+VnyxGaYeVznvI0eQ==
+    secure: AAABALn3t0lzCcg8T6eYporMXav/t0NAPdIQws6U9xiLC84XSRMV4A+eYUor2qXdhUQs8LF4DsgnHLZHMvq/ZVBRoeDOE7av96j+DtCd9Ybq2+tfMw==
   aws:region: ap-northeast-2
   network:vpcCidr: 10.50.0.0/16
   network:availabilityZones:
