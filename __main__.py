@@ -18,7 +18,6 @@ if stack != "test" and not (stack in {"shared", "prod"} and (is_preview or appro
     )
 
 from mate_infra.components.backend_parameters import BackendParameters
-from mate_infra.components.database import Database
 from mate_infra.components.database_backup import DatabaseBackup
 from mate_infra.components.document_storage import DocumentStorage
 from mate_infra.components.edge import Edge, create_dkim_dns, create_mail_from_dns
@@ -27,7 +26,6 @@ from mate_infra.components.identity import RuntimeIdentity, WorkloadTrust
 from mate_infra.components.network import Network
 from mate_infra.components.vpn import WireGuardGateway
 from mate_infra.config.backend_parameters import BackendParametersConfig
-from mate_infra.config.database import DatabaseConfig
 from mate_infra.config.edge import EdgeConfig
 from mate_infra.config.email import EmailConfig
 from mate_infra.config.identity import IdentityConfig, RuntimeConfig
@@ -101,38 +99,14 @@ if context.stack == "shared":
     pulumi.export("trustAnchorArn", trust.arn)
 
 elif context.stack == "prod":
-    database_config = DatabaseConfig.from_pulumi()
-
-    network_settings = pulumi.Config("network")
-    shared_stack = pulumi.StackReference(network_settings.require("sharedStack"))
-
-    vpc_id = shared_stack.require_output("vpcId")
-    database_subnet_ids = shared_stack.require_output("databaseSubnetIds")
-    vpn_security_group_id = shared_stack.require_output("vpnSecurityGroupId")
-
-    database = Database(
-        context.resource_name("database"),
-        context=context,
-        config=database_config,
-        vpc_id=vpc_id,
-        database_subnet_ids=database_subnet_ids,
-        vpn_security_group_id=vpn_security_group_id,
-    )
+    email_config = EmailConfig.from_pulumi()
+    edge_config = EdgeConfig.from_pulumi()
 
     # 서버(mate-service)에서 도는 운영 DB의 백업 저장소
     database_backup = DatabaseBackup(context.resource_name("database-backup"), context=context)
     pulumi.export("databaseBackupBucket", database_backup.bucket_name)
 
-    pulumi.export("databaseHost", database.host)
-    pulumi.export("databasePort", database.port)
-    pulumi.export("databaseName", database.database_name)
-    pulumi.export("databaseSecurityGroupId", database.security_group_id)
-    pulumi.export("databaseMasterSecretArn", database.master_secret_arn)
-
     # 운영 메일 자원은 prod에서 생성하고 출력도 같은 스택에서 관리한다.
-    email_config = EmailConfig.from_pulumi()
-    edge_config = EdgeConfig.from_pulumi()
-
     email = Email(
         context.resource_name("email"),
         context=context,
@@ -203,7 +177,7 @@ if context.stack in {"test", "prod"}:
                 configuration_set_name=email.configuration_set_name,
             )
         )
-        # 운영 DB는 백엔드와 같은 서버(mate-service)의 mate-prod-postgres다. RDS로 되돌리려면 이 커밋을 되돌린다.
+        # 운영 DB는 백엔드와 같은 서버(mate-service)의 mate-prod-postgres다.
         generated_parameters["spring.datasource.url"] = (
             "jdbc:postgresql://localhost:25432/mate_prod"
             "?sslmode=verify-full&sslrootcert=/run/rds-ca-bundle.pem"

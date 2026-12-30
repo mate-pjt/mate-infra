@@ -4,7 +4,7 @@ Mate 서비스의 인프라를 Python과 Pulumi로 관리하는 저장소입니�
 
 ## Scope
 
-- AWS 네트워크와 비공개 RDS
+- AWS 네트워크와 운영 DB 백업용 S3
 - Proxmox 환경에서 AWS로 연결하는 VPN 게이트웨이
 - 환경별 Parameter Store와 스토리지
 - Amazon SES 이메일 발송 기반
@@ -18,7 +18,6 @@ Mate 서비스의 인프라를 Python과 Pulumi로 관리하는 저장소입니�
 shared
 ├── VPC와 네트워크
 ├── VPN EC2
-├── RDS PostgreSQL 인스턴스
 └── SES 공통 인증
 
 test
@@ -27,7 +26,7 @@ test
 └── 비공개 문서 S3 (버전 관리, 명시적 CORS)
 
 prod
-├── 운영 데이터베이스는 shared RDS 사용, SQL 역할은 별도 관리
+├── 운영 데이터베이스는 mate-service에서 별도 관리, S3 백업만 관리
 ├── /mate/prod 파라미터
 └── 선택적 Roles Anywhere 실행 역할
 ```

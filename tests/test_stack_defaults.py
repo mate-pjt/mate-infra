@@ -10,7 +10,7 @@ from stack_settings import run_stack, settings
     [
         ("shared", "network:availabilityZones"),
         ("test", "storage:documentAllowedOrigins"),
-        ("prod", "database:databaseName"),
+        ("prod", "email:domain"),
     ],
 )
 def test_missing_required_config_registers_no_resources(
@@ -41,7 +41,7 @@ def test_environment_resources_follow_stack_ownership(pulumi_mocks, monkeypatch,
     types = [item.typ for item in pulumi_mocks.resources]
     assert "aws:s3/bucket:Bucket" in types
     assert "aws:rolesanywhere/profile:Profile" in types
-    assert ("aws:rds/instance:Instance" in types) is (stack == "prod")
+    assert "aws:rds/instance:Instance" not in types
     assert ("aws-native:ses:EmailIdentity" in types) is (stack == "prod")
     assert not any(item.startswith("cloudflare:index/zeroTrustTunnel") for item in types)
 
