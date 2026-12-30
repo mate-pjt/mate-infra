@@ -4,7 +4,6 @@ import pulumi
 import pytest
 
 from mate_infra.config.backend_parameters import BackendParameterConfig, BackendParametersConfig
-from mate_infra.config.database import DatabaseConfig
 from mate_infra.config.network import NetworkConfig
 from mate_infra.config.vpn import VpnConfig, VpnPeerConfig
 
@@ -110,47 +109,6 @@ def test_invalid_network_cidr_is_rejected() -> None:
         )
 
 
-def _create_database_config(
-    *,
-    database_name: str = "mate_prod",
-    engine_version: str = "16.15",
-    instance_class: str = "db.t4g.micro",
-    allocated_storage: int = 20,
-    max_allocated_storage: int = 100,
-    backup_retention_days: int = 7,
-) -> DatabaseConfig:
-    """테스트마다 필요한 값만 바꿀 수 있는 정상 DB 설정을 생성"""
-    return DatabaseConfig(
-        database_name=database_name,
-        engine_version=engine_version,
-        instance_class=instance_class,
-        allocated_storage=allocated_storage,
-        max_allocated_storage=max_allocated_storage,
-        backup_retention_days=backup_retention_days,
-        multi_az=False,
-        deletion_protection=True,
-    )
-
-
-def test_valid_database_config_is_created() -> None:
-    """올바른 RDS 설정이면 객체를 생성"""
-    config = _create_database_config()
-
-    assert config.database_name == "mate_prod"
-    assert config.engine_version == "16.15"
-    assert config.instance_class == "db.t4g.micro"
-
-
-@pytest.mark.parametrize(
-    "database_name",
-    ["", "1mate", "mate-prod", "mate prod", "한글DB"],
-)
-def test_invalid_database_name_is_rejected(database_name: str) -> None:
-    """RDS PostgreSQL 이름 규칙을 위반한 초기 DB 이름을 거부"""
-    with pytest.raises(ValueError):
-        _create_database_config(database_name=database_name)
-
-
 @pytest.mark.parametrize(
     "parameter_name",
     [
@@ -215,55 +173,6 @@ def test_secret_backend_parameter_requires_positive_version() -> None:
             name="spring.datasource.password",
             value="secret",
             secret=True,
-        )
-
-
-@pytest.mark.parametrize("engine_version", ["15.10", "16", "16.latest"])
-def test_invalid_database_engine_version_is_rejected(
-    engine_version: str,
-) -> None:
-    """PostgreSQL 16의 숫자형 마이너 버전이 아니면 거부"""
-    with pytest.raises(ValueError):
-        _create_database_config(engine_version=engine_version)
-
-
-def test_invalid_database_instance_class_is_rejected() -> None:
-    """RDS 인스턴스 클래스 형식이 아니면 거부"""
-    with pytest.raises(ValueError):
-        _create_database_config(instance_class="t4g.micro")
-
-
-def test_database_storage_below_minimum_is_rejected() -> None:
-    """gp3의 최소 용량보다 작으면 거부"""
-    with pytest.raises(ValueError):
-        _create_database_config(allocated_storage=19)
-
-
-def test_database_maximum_storage_below_initial_size_is_rejected() -> None:
-    """자동 확장 상한이 초기 용량보다 작으면 거부"""
-    with pytest.raises(ValueError):
-        _create_database_config(
-            allocated_storage=40,
-            max_allocated_storage=20,
-        )
-
-
-@pytest.mark.parametrize("backup_retention_days", [1, 7, 35])
-def test_database_positive_backup_retention_is_preserved(backup_retention_days: int) -> None:
-    """최소 보존부터 향후 확장까지 요청한 기간을 유지하며 백업을 끄지 않음"""
-    config = _create_database_config(backup_retention_days=backup_retention_days)
-
-    assert config.backup_retention_days == backup_retention_days
-
-
-@pytest.mark.parametrize("backup_retention_days", [0, 36])
-def test_database_backup_retention_outside_range_is_rejected(
-    backup_retention_days: int,
-) -> None:
-    """RDS가 지원하는 백업 보존 범위를 벗어나면 거부"""
-    with pytest.raises(ValueError):
-        _create_database_config(
-            backup_retention_days=backup_retention_days,
         )
 
 
@@ -475,17 +384,6 @@ def test_peer_cannot_use_reserved_or_server_address(address):
 
 def test_server_host_prefix_is_supported():
     assert _create_vpn_config(server_address="10.60.0.1/32").server_address == "10.60.0.1/32"
-
-
-@pytest.mark.parametrize("name", ["a" * 64, "has.dot", "name\n"])
-def test_database_name_rejects_length_and_invalid_characters(name):
-    with pytest.raises(ValueError):
-        _create_database_config(database_name=name)
-
-
-@pytest.mark.parametrize("name", ["a", "_mate", "a" * 63])
-def test_database_name_accepts_original_identifier_contract(name):
-    assert _create_database_config(database_name=name).database_name == name
 
 
 @pytest.mark.parametrize("kind", ["invalid-base64", "short", "long"])

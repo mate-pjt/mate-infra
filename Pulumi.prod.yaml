@@ -10,16 +10,7 @@ config:
   edge:domain: mate-bid.com
   # 적용 전 Cloudflare 인증 필요: prod용 암호화 설정 또는 배포 환경에서 주입.
   # shared의 cloudflare:apiToken 암호문은 이 스택으로 복사하지 않는다.
-  network:sharedStack: shoon95/mate-infra/shared
   aws:region: ap-northeast-2
-  database:databaseName: mate_prod
-  database:engineVersion: "16.15"
-  database:instanceClass: "db.t4g.micro"
-  database:allocatedStorage: "20"
-  database:maxAllocatedStorage: "100"
-  database:backupRetentionDays: "1"
-  database:multiAz: "false"
-  database:deletionProtection: "true"
   storage:documentAllowedOrigins:
     - https://mate-bid.com
     - https://admin.mate-bid.com

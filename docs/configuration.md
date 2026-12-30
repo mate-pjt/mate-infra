@@ -12,7 +12,7 @@ Pulumi가 생성한 `secure:` 암호문을 저장한다. 평문 비밀값·개�
 | --- | --- | --- |
 | shared | VPC, 공개·DB 서브넷과 라우팅, WireGuard EC2·SSM·EIP, Roles Anywhere trust anchor, Cloudflare Tunnel·선택한 API DNS | 없음 |
 | test | 비공개 문서 S3, backend SSM, Roles Anywhere 실행 역할·profile | shared trust anchor |
-| prod | RDS PostgreSQL, VPN↔DB 보안 그룹 규칙, SES·메일 DNS, 비공개 문서 S3, backend SSM, 실행 역할·profile | shared VPC·DB 서브넷·VPN 보안 그룹·trust anchor |
+| prod | 운영 DB 백업 S3, SES·메일 DNS, 비공개 문서 S3, backend SSM, 실행 역할·profile | shared trust anchor |
 
 장기 보관 ArchiveStorage는 현재 생성하지 않는다. test PostgreSQL과 Mailpit은
 VM Compose에서 관리한다. prod 문서 S3는 prod 스택이 직접 생성한다.
@@ -84,15 +84,8 @@ Mailpit ingress에만 Access JWT audience/issuer 검증을 설정한다. 기존 
 
 ## prod 데이터베이스·메일 설정
 
-`database` 필수 키는 `databaseName`, `engineVersion`, `instanceClass`,
-`allocatedStorage`, `maxAllocatedStorage`, `backupRetentionDays`, `multiAz`,
-`deletionProtection`이다. PostgreSQL 16.x, 최소 20GiB, 초기 용량 이상의 확장 상한,
-1–35일 백업 보존을 요구한다. DB 이름은 기존 계약대로 1–63자의 ASCII 영문·숫자·밑줄이며
-첫 글자는 영문 또는 밑줄이어야 한다.
-
-`network:sharedStack`에서 `vpcId`, `databaseSubnetIds`, `vpnSecurityGroupId`를 참조한다.
-RDS는 비공개·암호화·TLS 강제·관리형 관리자 비밀번호를 사용한다. VPN 보안 그룹에서
-DB 보안 그룹으로 향하는 TCP 5432 송신·수신 규칙도 prod가 관리한다.
+운영 DB는 `mate-service`의 PostgreSQL이다. 구성과 백업은 [서버의 운영 DB](prod-local-database.md)를 따른다.
+prod stack은 RDS를 만들지 않고, DB 백업용 S3 버킷만 관리한다.
 
 메일에는 `email:domain`과 `edge:accountId`, `edge:zoneId`, `edge:domain`이 필요하다.
 두 도메인은 일치해야 한다. prod는 AWS Native SES 도메인 identity, TLS 필수

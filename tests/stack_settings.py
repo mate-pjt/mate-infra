@@ -13,15 +13,6 @@ ROOT = Path(__file__).resolve().parents[1]
 def settings():
     return {
         "aws:region": "ap-northeast-2",
-        "database:databaseName": "mate_prod",
-        "database:engineVersion": "16.15",
-        "database:instanceClass": "db.t4g.micro",
-        "database:allocatedStorage": "20",
-        "database:maxAllocatedStorage": "100",
-        "database:backupRetentionDays": "7",
-        "database:multiAz": "false",
-        "database:deletionProtection": "true",
-        "network:sharedStack": "unit/mate-infra/shared",
         "email:domain": "example.com",
         "edge:accountId": "a" * 32,
         "edge:zoneId": "b" * 32,

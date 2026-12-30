@@ -67,9 +67,6 @@ class RecordingMocks(pulumi.runtime.Mocks):
             state["arn"] = f"arn:aws:sns:ap-northeast-2:123456789012:{args.inputs['name']}"
         elif args.typ == "pulumi:pulumi:StackReference":
             state["outputs"] = {
-                "vpcId": "mock-vpc",
-                "databaseSubnetIds": ["mock-subnet-a", "mock-subnet-c"],
-                "vpnSecurityGroupId": "mock-vpn-sg",
                 "trustAnchorArn": "arn:aws:rolesanywhere:ap-northeast-2:123456789012:trust-anchor/test-anchor",
             }
             state["secretOutputNames"] = []
@@ -89,24 +86,7 @@ class RecordingMocks(pulumi.runtime.Mocks):
                 state.get("dkimSigningAttributes", {}),
                 tokens=["dkim-one", "dkim-two", "dkim-three"],
             )
-        if args.typ == "aws:rds/instance:Instance":
-            state.update(
-                {
-                    "address": f"{args.name}.example.internal",
-                    "port": 5432,
-                    "masterUserSecrets": [
-                        {
-                            "kmsKeyId": "test-kms-key-id",
-                            "secretArn": (
-                                "arn:aws:secretsmanager:ap-northeast-2:"
-                                "123456789012:secret:mate-shared-postgres"
-                            ),
-                            "secretStatus": "active",
-                        }
-                    ],
-                }
-            )
-        elif args.typ == "aws:ec2/eip:Eip":
+        if args.typ == "aws:ec2/eip:Eip":
             state["publicIp"] = "203.0.113.10"
         elif args.typ == "aws:ssm/parameter:Parameter":
             state["arn"] = f"arn:aws:ssm:ap-northeast-2:123456789012:parameter{args.inputs['name']}"
