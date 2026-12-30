@@ -11,7 +11,7 @@ config:
   network:databaseSubnetCidrs:
     - 10.50.10.0/24
     - 10.50.11.0/24
-  vpn:instanceType: t4g.micro
+  vpn:instanceType: t4g.nano
   vpn:amiId: ami-034081fee4d2f6678
   vpn:wireguardCidr: 10.60.0.0/24
   vpn:serverAddress: 10.60.0.1/24

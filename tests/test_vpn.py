@@ -6,6 +6,7 @@ import subprocess
 from importlib.resources import files
 
 import pulumi
+import pulumi_aws as aws
 import pytest
 
 from mate_infra.components.vpn import WireGuardGateway, _build_user_data
@@ -283,3 +284,19 @@ unzip() {{ echo EXTRACT; return 23; }}
         assert result.stdout.index("VERIFIED") < result.stdout.index("EXTRACT")
     if fingerprint == "WRONG" or architecture == "armv7l":
         assert "DOWNLOAD" not in result.stdout
+
+
+def test_bootstrap_change_does_not_replace_the_running_gateway(pulumi_mocks, monkeypatch) -> None:
+    """서버에만 있는 VPN 규칙이 사라지지 않게 부팅 스크립트 변경을 무시하는지 확인"""
+    create_instance = aws.ec2.Instance
+    ignored = []
+
+    def record_options(*args, **kwargs):
+        ignored.append(kwargs["opts"].ignore_changes)
+        return create_instance(*args, **kwargs)
+
+    monkeypatch.setattr(aws.ec2, "Instance", record_options)
+
+    _deploy_vpn()
+
+    assert ignored == [["user_data"]]

@@ -57,8 +57,10 @@ VM의 SSH 키 인증과 관리자 권한은 별도로 확인하며 runner 자동
 인스턴스를 재생성하면 코드에 기록된 user data가 설정을 다시 만든다.
 코드만 수정하고 아직 적용하지 않은 기존 EC2는 재부팅해도 새 SSH 규칙을 받지 않는다.
 
-`user_data_replace_on_change=True`이므로 이 스크립트 변경의 적용은 VPN EC2 교체를 유발한다.
-먼저 `AWS_PROFILE=mate-admin pulumi preview --stack shared --diff`로 EC2 및 EIP 연결 변경을
+이미 만든 VPN EC2에는 스크립트 변경이 적용되지 않는다(`ignore_changes=["user_data"]`).
+mate-dev와 Cartify의 VPN 연결·전달 규칙은 서버에만 있어서, 서버가 교체되면 사라지기 때문이다.
+교체가 필요하면 서버에만 있는 규칙을 먼저 옮길 준비를 하고 이 설정을 잠시 뺀다.
+그때는 먼저 `AWS_PROFILE=mate-admin pulumi preview --stack shared --diff`로 EC2 및 EIP 연결 변경을
 확인한다. 기존 EIP와 서버 키가 유지되는지, 다른 자원의 변경이 섞이지 않았는지 검토하고
 VPN 중단 승인을 받은 뒤에만 적용한다. 새 EC2의 부팅·패키지 설치·SSM 키 조회 실패로 중단이
 길어질 수 있으며, SSH 규칙만 갱신하려고 전체 user data를 기존 서버에서 수동 재실행하지 않는다.
