@@ -40,6 +40,10 @@ prod는 database 설정부터 읽는다. prod에는 빈 설정으로 아무 자�
 | identity | `caCertificatePath` |
 | edge | `accountId`, `zoneId`, `domain` |
 
+vpn의 `wireguardCidr`, `serverAddress`, `listenPort`, `peers`, `serverPrivateKey`는 서버를 처음 만들 때만
+쓴다. 바꿔서 적용해도 이미 있는 VPN 서버에는 반영되지 않으므로 [runbook](runbook.md)의
+"VPN을 통한 VM 관리 접속" 절차를 따른다. 특히 `listenPort`만 바꾸면 보안 그룹만 바뀌어 VPN이 모두 끊긴다.
+
 AZ는 두 개 이상이며 중복되면 안 된다. DB 서브넷 수는 AZ 수와 같아야 한다.
 VPC와 서브넷은 IPv4 /16–/28 범위이고, 서브넷은 VPC 내부에서 서로 겹치면 안 된다.
 VPN 대역은 VPC와 겹치면 안 된다. 피어는 `name`, `/32` 형식의 `address`,

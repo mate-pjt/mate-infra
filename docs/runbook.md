@@ -59,6 +59,11 @@ VM의 SSH 키 인증과 관리자 권한은 별도로 확인하며 runner 자동
 
 이미 만든 VPN EC2에는 스크립트 변경이 적용되지 않는다(`ignore_changes=["user_data"]`).
 mate-dev와 Cartify의 VPN 연결·전달 규칙은 서버에만 있어서, 서버가 교체되면 사라지기 때문이다.
+- 연결을 끊거나 키를 바꿀 때는 코드의 `vpn:peers`만 고치면 안 된다. 서버의 실행 중인 WireGuard와
+  `/etc/wireguard/wg0.conf`에서도 그 키를 지우고, `wg show wg0 peers`에 없는지 확인한다.
+  Mac mini 연결은 `cartify-mini-mate.service`가 따로 넣으므로 이 서비스도 함께 끈다.
+- `vpn:listenPort`는 서버와 보안 그룹을 함께 바꾸는 별도 작업으로만 바꾼다.
+
 교체가 필요하면 서버에만 있는 규칙을 먼저 옮길 준비를 하고 이 설정을 잠시 뺀다.
 그때는 먼저 `AWS_PROFILE=mate-admin pulumi preview --stack shared --diff`로 EC2 및 EIP 연결 변경을
 확인한다. 기존 EIP와 서버 키가 유지되는지, 다른 자원의 변경이 섞이지 않았는지 검토하고
